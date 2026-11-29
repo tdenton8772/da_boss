@@ -52,6 +52,16 @@ describe("nextWatchAction — one repo, one sweep (pure)", () => {
   });
 });
 
+describe("nextWatchAction — a concluding head (result known, a final status still owed)", () => {
+  it("is not launched or concluded again while main stays put", () => {
+    expect(nextWatchAction("aaa", state({ status: "concluding", result: "green" }), [])).toBe("nothing");
+  });
+  it("never holds back a newer head", () => {
+    expect(nextWatchAction("bbb", state({ status: "concluding", result: "red" }), [])).toBe("launch");
+    expect(nextWatchAction("bbb", state({ status: "concluding", result: "red" }), [], { maxParallel: 2 })).toBe("launch");
+  });
+});
+
 describe("nextWatchAction — coalescing (settle window + parallel cap)", () => {
   const T = 1_000_000;
   it("settles a new head: waits until it has stayed put for the window", () => {

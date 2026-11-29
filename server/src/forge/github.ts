@@ -238,28 +238,49 @@ export async function getCommitMessage(repoUrl: string, sha: string, token: stri
 
 export type CommitState = "pending" | "success" | "failure" | "error";
 
+/** Waits between tries of a commit-status post the host didn't take (5xx, network error). */
+export const STATUS_RETRY_DELAYS_MS = [3_000, 10_000, 30_000];
+
+/** A commit-status answer worth another try: no answer at all (0) or the host's own
+ *  failure (5xx). Any other non-2xx is a refusal (token can't write statuses, unknown
+ *  commit) that a retry won't change. */
+export function isRetryableStatus(code: number): boolean {
+  return code === 0 || code >= 500;
+}
+
 /** Set a commit status (context = one check, e.g. "daboss/test-api"). Needs a token
  *  that may write statuses (classic `repo:status`, or fine-grained "Commit
- *  statuses: write"). Returns the HTTP status (0 = network error), never throws. */
+ *  statuses: write"). A 5xx or network error is tried again after each of
+ *  `retryDelaysMs` (posting twice is harmless: the host keeps the newest status per
+ *  context). Returns the last HTTP status (0 = network error), never throws. */
 export async function setCommitStatus(
   repoUrl: string, sha: string, token: string,
-  s: { state: CommitState; context: string; description?: string; targetUrl?: string }
+  s: { state: CommitState; context: string; description?: string; targetUrl?: string },
+  opts?: { retryDelaysMs?: number[] }
 ): Promise<number> {
   const gh = parseRepo(repoUrl);
   if (!gh) return 0;
-  try {
-    const res = await ghFetch(`${API}/repos/${gh.owner}/${gh.repo}/statuses/${encodeURIComponent(sha)}`, token, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        state: s.state, context: s.context,
-        ...(s.description ? { description: s.description.slice(0, 140) } : {}),
-        ...(s.targetUrl ? { target_url: s.targetUrl } : {}),
-      }),
-    });
-    return res.status;
-  } catch {
-    return 0;
+  const post = async (): Promise<number> => {
+    try {
+      const res = await ghFetch(`${API}/repos/${gh.owner}/${gh.repo}/statuses/${encodeURIComponent(sha)}`, token, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          state: s.state, context: s.context,
+          ...(s.description ? { description: s.description.slice(0, 140) } : {}),
+          ...(s.targetUrl ? { target_url: s.targetUrl } : {}),
+        }),
+      });
+      return res.status;
+    } catch {
+      return 0;
+    }
+  };
+  const delays = opts?.retryDelaysMs ?? STATUS_RETRY_DELAYS_MS;
+  for (let attempt = 0; ; attempt++) {
+    const code = await post();
+    if (!isRetryableStatus(code) || attempt >= delays.length) return code;
+    await new Promise((r) => setTimeout(r, delays[attempt]));
   }
 }
 

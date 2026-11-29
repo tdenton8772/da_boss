@@ -61,6 +61,11 @@ export const config = {
   mainWatchRepos: (process.env.DABOSS_MAIN_WATCH_REPOS || "").split(",").map((s) => s.trim()).filter(Boolean),
   // Post each test phase's result on the commit as a GitHub status ("daboss/<phase>").
   commitStatus: ["1", "on", "true"].includes((process.env.DABOSS_COMMIT_STATUS || "").toLowerCase()),
+  // Seconds to wait before each further try of a status post the host didn't take
+  // (5xx, network error); empty = one try. A final status still not posted after
+  // these is posted again on later sweeps (the head reads "concluding" meanwhile).
+  commitStatusRetrySeconds: (process.env.DABOSS_COMMIT_STATUS_RETRY_SECONDS ?? "3,10,30")
+    .split(",").map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => Number.isFinite(n) && n >= 0 && n <= 300),
   // Link from a commit status back to da_boss (optional).
   publicUrl: (process.env.DABOSS_PUBLIC_URL || "").replace(/\/$/, ""),
   // Phase scheduler: how often to sweep repos for due `schedule:` phases.
