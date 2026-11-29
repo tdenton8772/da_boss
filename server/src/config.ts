@@ -56,6 +56,11 @@ export const config = {
   // At most this many of one head's test phases run at once; the rest queue and
   // start as slots free (bounds the node pool a merge can scale up). 0 = all at once.
   mainWatchMaxParallel: parseInt(process.env.DABOSS_MAIN_WATCH_MAX_PARALLEL || "0", 10),
+  // A launch the namespace quota refuses ("exceeded quota") leaves its phase queued
+  // and is tried again each sweep. After this many minutes of refusals with no
+  // launch in between, the refusal is recorded as the phase's error, so a phase
+  // that can never fit doesn't keep its head "testing" for good. 0 = at once.
+  mainWatchQuotaWaitMinutes: parseInt(process.env.DABOSS_MAIN_WATCH_QUOTA_WAIT_MINUTES || "30", 10),
   // Comma-separated repo URLs: watch exactly these (plus nothing else). Empty =
   // every repo an agent has worked in or a pipeline has run on.
   mainWatchRepos: (process.env.DABOSS_MAIN_WATCH_REPOS || "").split(",").map((s) => s.trim()).filter(Boolean),

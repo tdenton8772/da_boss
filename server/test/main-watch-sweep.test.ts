@@ -16,6 +16,9 @@ const h = vi.hoisted(() => ({
   imageErrors: {} as Record<string, string>,
   /** Run ids whose pod exists in the cluster. */
   pods: new Set<string>(),
+  /** Every launch tried (phase), and what the cluster throws at a launch, if anything. */
+  attempts: [] as string[],
+  refuse: (_phase: string): Error | null => null,
   notes: [] as string[],
   /** Every status post the host received, in order. */
   posts: [] as Array<{ sha: string; context: string; state: string }>,
@@ -27,6 +30,9 @@ vi.mock("../src/pipeline/service.js", () => ({
   listTestPhases: async () => h.phases,
   resolvePhase: async (_userId: string, _repoUrl: string, _ref: string, phase: string) => ({ ph: { command: "true" }, secrets: {}, gitToken: "t", phase }),
   launchResolved: async (runId: string, _repoUrl: string, _ref: string, r: { phase: string }, sha?: string, opts?: { imagesReady?: boolean }) => {
+    h.attempts.push(r.phase);
+    const refusal = h.refuse(r.phase);
+    if (refusal) throw refusal;
     h.launched.push({ runId, phase: r.phase, sha, imagesReady: opts?.imagesReady });
     h.pods.add(runId);
   },
@@ -36,7 +42,10 @@ vi.mock("../src/pipeline/service.js", () => ({
     return h.imageErrors;
   },
 }));
-vi.mock("../src/agent/pod-dispatcher.js", () => ({ pipelineRunPodExists: async (runId: string) => h.pods.has(runId) }));
+vi.mock("../src/agent/pod-dispatcher.js", async (original) => ({
+  ...(await original<typeof import("../src/agent/pod-dispatcher.js")>()),
+  pipelineRunPodExists: async (runId: string) => h.pods.has(runId),
+}));
 vi.mock("../src/forge/github.js", async (original) => ({
   ...(await original<typeof import("../src/forge/github.js")>()),
   getBranchHead: async () => h.head,
@@ -45,6 +54,7 @@ vi.mock("../src/forge/github.js", async (original) => ({
 vi.mock("../src/agent/image-prewarm.js", () => ({ prewarmRepoImage: async () => {} }));
 vi.mock("../src/notifications/ntfy.js", () => ({ sendNotification: async (title: string) => { h.notes.push(title); } }));
 
+import { ApiException } from "@kubernetes/client-node";
 import * as queries from "../src/db/queries.js";
 import { LocalAesCipher, setCipher } from "../src/crypto/cipher.js";
 import { config } from "../src/config.js";
@@ -88,7 +98,7 @@ async function finishedHead(sha: string, runs: Record<string, string>): Promise<
 
 const saved = {
   commitStatus: config.commitStatus, retry: config.commitStatusRetrySeconds, publicUrl: config.publicUrl,
-  settle: config.mainWatchSettleSeconds, cap: config.mainWatchMaxParallel,
+  settle: config.mainWatchSettleSeconds, cap: config.mainWatchMaxParallel, quotaWait: config.mainWatchQuotaWaitMinutes,
 };
 
 beforeEach(async () => {
@@ -97,9 +107,9 @@ beforeEach(async () => {
   await queries.upsertUserGitCredential(USER, await new LocalAesCipher(KEY).encrypt("token"));
   Object.assign(h, {
     head: SHA_A, message: "a change", phases: [], launched: [], notes: [], posts: [], answer: () => 201,
-    imagePasses: [], imageBuild: () => {}, imageErrors: {}, pods: new Set<string>(),
+    imagePasses: [], imageBuild: () => {}, imageErrors: {}, pods: new Set<string>(), attempts: [], refuse: () => null,
   });
-  Object.assign(config, { commitStatus: true, commitStatusRetrySeconds: [0, 0], publicUrl: "", mainWatchSettleSeconds: 0, mainWatchMaxParallel: 0 });
+  Object.assign(config, { commitStatus: true, commitStatusRetrySeconds: [0, 0], publicUrl: "", mainWatchSettleSeconds: 0, mainWatchMaxParallel: 0, mainWatchQuotaWaitMinutes: 30 });
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: { body?: string }) => {
     const m = /\/statuses\/([0-9a-f]+)$/.exec(String(url));
     if (!m) throw new Error(`unexpected request in a sweep test: ${url}`);
@@ -119,7 +129,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   Object.assign(config, {
     commitStatus: saved.commitStatus, commitStatusRetrySeconds: saved.retry, publicUrl: saved.publicUrl,
-    mainWatchSettleSeconds: saved.settle, mainWatchMaxParallel: saved.cap,
+    mainWatchSettleSeconds: saved.settle, mainWatchMaxParallel: saved.cap, mainWatchQuotaWaitMinutes: saved.quotaWait,
   });
 });
 
@@ -371,5 +381,100 @@ describe("a launch interrupted by a restart", () => {
     expect((await queries.getPipelineRun("run_going"))?.status).toBe("running");
     expect(h.launched).toEqual([]);
     expect((await getState()).launching).toBeUndefined();
+  });
+});
+
+describe("a launch the namespace quota refuses", () => {
+  // What the cluster answers when the pod doesn't fit the namespace's ResourceQuota right now.
+  const quotaFull = () => new ApiException(403, "Forbidden", JSON.stringify({
+    kind: "Status", status: "Failure", reason: "Forbidden", code: 403,
+    message: 'pods "daboss-pl-run-x" is forbidden: exceeded quota: compute, requested: requests.memory=2Gi, used: requests.memory=7Gi, limited: requests.memory=8Gi',
+  }), {});
+  const finish = async (phase: string, status: string) =>
+    queries.updatePipelineRun(h.launched.find((l) => l.phase === phase)!.runId, { status, completed: true });
+
+  it("leaves the phase queued with no run recorded, and starts it on a later sweep", async () => {
+    h.phases = ["test-api", "test-web", "test-docs"];
+    let full = true;
+    h.refuse = (phase) => (full && phase !== "test-api" ? quotaFull() : null);
+
+    await sweep();
+    // test-api fit; test-web was refused; test-docs wasn't even tried (it would be refused too).
+    expect(h.attempts).toEqual(["test-api", "test-web"]);
+    let st = await getState();
+    expect(st.status).toBe("testing");
+    expect(st.queued).toEqual(["test-web", "test-docs"]);
+    expect(st.runIds).toHaveLength(1);
+    expect(st.launching).toBeUndefined();
+    expect(st.quotaSince).toBeGreaterThan(0);
+    // Nothing that reads as a result: the only run row is the phase that started.
+    expect((await runsOf()).map((r) => [r.phase, r.status])).toEqual([["test-api", "pending"]]);
+    // The commit shows the two as waiting.
+    expect(h.posts.filter((p) => p.state === "pending").map((p) => p.context).sort())
+      .toEqual(["daboss/test-api", "daboss/test-docs", "daboss/test-web"]);
+
+    // Still full: tried again (one launch), still queued, still no rows, no repeated "queued" posts.
+    const posted = h.posts.length;
+    await sweep();
+    expect(h.attempts).toEqual(["test-api", "test-web", "test-web"]);
+    expect((await getState()).queued).toEqual(["test-web", "test-docs"]);
+    expect(await runsOf()).toHaveLength(1);
+    expect(h.posts).toHaveLength(posted);
+
+    // Even with every started run finished, the head is not concluded while phases wait.
+    await finish("test-api", "passed");
+    await sweep();
+    expect((await getState()).status).toBe("testing");
+
+    // Room again: both start, and the head goes green on their results alone.
+    full = false;
+    await sweep();
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api", "test-web", "test-docs"]);
+    st = await getState();
+    expect(st.queued).toEqual([]);
+    expect(st.quotaSince).toBeUndefined();
+    await finish("test-web", "passed");
+    await finish("test-docs", "passed");
+    await sweep();
+    expect((await getState()).status).toBe("green");
+    expect((await runsOf()).map((r) => r.status)).toEqual(["passed", "passed", "passed"]);
+    expect(h.notes).toEqual([]);
+  });
+
+  it("is recorded as the phase's error once it has been refused for longer than the wait", async () => {
+    h.phases = ["test-api", "test-web"];
+    h.refuse = () => quotaFull();
+    await sweep();
+    expect((await getState()).queued).toEqual(["test-api", "test-web"]);
+    expect(await runsOf()).toEqual([]);
+
+    // 31 minutes of refusals later (the wait is 30).
+    await setState({ ...(await getState()), quotaSince: Date.now() - 31 * 60_000 });
+    await sweep();
+    const runs = await runsOf();
+    expect(runs.map((r) => [r.phase, r.status]).sort()).toEqual([["test-api", "error"], ["test-web", "error"]]);
+    expect(runs[0].log).toContain("refused by the namespace quota for 31 minutes");
+    expect(runs[0].log).toContain("exceeded quota");
+    await sweep();
+    expect((await getState()).status).toBe("red");
+  });
+
+  it("with no wait configured, a refusal is an error at once (the old behaviour)", async () => {
+    config.mainWatchQuotaWaitMinutes = 0;
+    h.phases = ["test"];
+    h.refuse = () => quotaFull();
+    await sweep();
+    expect((await runsOf()).map((r) => r.status)).toEqual(["error"]);
+    expect((await getState()).queued).toEqual([]);
+  });
+
+  it("any other refusal is still the phase's error", async () => {
+    h.phases = ["test-api", "test-web"];
+    h.refuse = (phase) => (phase === "test-api"
+      ? new ApiException(403, "Forbidden", JSON.stringify({ message: 'pods "daboss-pl-run-x" is forbidden: violates PodSecurity "restricted:latest"' }), {})
+      : null);
+    await sweep();
+    expect((await runsOf()).map((r) => [r.phase, r.status]).sort()).toEqual([["test-api", "error"], ["test-web", "pending"]]);
+    expect((await getState()).queued).toEqual([]);
   });
 });

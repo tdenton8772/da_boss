@@ -17,7 +17,7 @@ import * as queries from "../db/queries.js";
 import { getCipher } from "../crypto/cipher.js";
 import { getBranchHead, getCommitMessage, setCommitStatus, isRetryableStatus, type CommitState } from "../forge/github.js";
 import { resolvePhase, launchResolved, listTestPhases, ensurePhaseImages } from "./service.js";
-import { pipelineRunPodExists } from "../agent/pod-dispatcher.js";
+import { pipelineRunPodExists, isQuotaRefusal } from "../agent/pod-dispatcher.js";
 import { sendNotification } from "../notifications/ntfy.js";
 import { prewarmRepoImage } from "../agent/image-prewarm.js";
 import { config } from "../config.js";
@@ -50,6 +50,8 @@ export interface WatchState {
   launching?: string[];
   /** The images `sha`'s phases need have been built (or found) once, for all of them. */
   imagesReady?: boolean;
+  /** When the namespace quota first refused a launch of `sha`, with none started since. */
+  quotaSince?: number;
   /** A newer head seen while `sha` was testing or settling, and when first seen. */
   nextSha?: string;
   nextSeenAt?: number;
@@ -188,7 +190,11 @@ const errorText = (err: unknown): string =>
  *  - The head's images are built once, for every phase still to run, before the
  *    first pod is created: no later launch waits on a build.
  *  - A phase that can't be resolved or launched becomes an `error` run, so the head
- *    still concludes (red) instead of re-launching every sweep. */
+ *    still concludes (red) instead of re-launching every sweep.
+ *  - A launch the namespace quota refuses is neither: the phase (and the rest of
+ *    the batch, which would be refused too) goes back to the front of the queue
+ *    with no run recorded, for a later sweep to start once running pods finish.
+ *    Only after config.mainWatchQuotaWaitMinutes of refusals is it an error. */
 async function startPhases(repoUrl: string, userId: string, token: string, st: WatchState, phases: string[]): Promise<void> {
   if (phases.length === 0) return;
   const sha = st.sha;
@@ -224,18 +230,40 @@ async function startPhases(repoUrl: string, userId: string, token: string, st: W
     await saveState(repoUrl, st);
   }
 
-  for (const { phase, runId } of batch) {
+  const quotaWaitMs = config.mainWatchQuotaWaitMinutes * 60_000;
+  /** These runs' launches have returned (started, failed, or put off): save that. */
+  const settle = async (runIds: string[]) => {
+    st.launching = (st.launching ?? []).filter((id) => !runIds.includes(id));
+    if (st.launching.length === 0) delete st.launching;
+    await saveState(repoUrl, st);
+  };
+  for (let i = 0; i < batch.length; i++) {
+    const { phase, runId } = batch[i];
     try {
       if (imageErrors[phase]) throw new Error(imageErrors[phase]);
       const r = await resolvePhase(userId, repoUrl, sha, phase);
       await launchResolved(runId, repoUrl, "main", r, sha, { imagesReady: st.imagesReady === true });
+      delete st.quotaSince;
       await postStatus(repoUrl, sha, token, phase, "pending", "running", runId, false);
     } catch (err) {
-      await failRun(runId, phase, errorText(err));
+      if (isQuotaRefusal(err) && Date.now() - (st.quotaSince ?? Date.now()) < quotaWaitMs) {
+        const waiting = batch.slice(i);
+        const firstRefusal = st.quotaSince === undefined;
+        st.quotaSince ??= Date.now();
+        for (const w of waiting) await queries.deleteUnlaunchedPipelineRun(w.runId);
+        st.runIds = st.runIds.filter((id) => !waiting.some((w) => w.runId === id));
+        st.queued = [...waiting.map((w) => w.phase), ...st.queued];
+        await settle(waiting.map((w) => w.runId));
+        logger.info({ repoUrl, head: sha.slice(0, 7), phases: waiting.map((w) => w.phase) }, "main-watch: launch refused by the namespace quota; phases stay queued");
+        if (firstRefusal) for (const w of waiting) await postStatus(repoUrl, sha, token, w.phase, "pending", "queued", undefined, false);
+        return;
+      }
+      const waited = isQuotaRefusal(err) && st.quotaSince !== undefined
+        ? `refused by the namespace quota for ${Math.round((Date.now() - st.quotaSince) / 60_000)} minutes: `
+        : "";
+      await failRun(runId, phase, waited + errorText(err));
     }
-    st.launching = st.launching!.filter((id) => id !== runId);
-    if (st.launching.length === 0) delete st.launching;
-    await saveState(repoUrl, st);
+    await settle([runId]);
   }
 }
 

@@ -1227,6 +1227,14 @@ export async function updatePipelineRun(
   }
 }
 
+/** Remove a run row whose launch never happened (it is still `pending`: no pod ever
+ *  reported in). For a launch that was put off, not failed, so it leaves no record
+ *  that reads as a result. Returns whether a row was removed. */
+export async function deleteUnlaunchedPipelineRun(id: string): Promise<boolean> {
+  const res = await getPool().query("DELETE FROM pipeline_runs WHERE id = $1 AND status = 'pending'", [id]);
+  return (res.rowCount ?? 0) > 0;
+}
+
 /** The newest PASSED run's artifact for a repo phase — the seed a phase with
  *  `artifact_from` consumes. Matches both URL forms of the repo (.git / bare). */
 export async function getLatestPassedArtifact(

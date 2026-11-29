@@ -752,6 +752,17 @@ export async function launchPipelineRunner(opts: {
   }
 }
 
+/** Whether a failed pod creation was the namespace's ResourceQuota saying "not now"
+ *  (HTTP 403 "... is forbidden: exceeded quota: ..."). That is a wait, not a verdict:
+ *  the same pod fits once running pods finish. Any other 403 (RBAC, an admission
+ *  policy, a LimitRange) is a refusal that waiting won't change. */
+export function isQuotaRefusal(err: unknown): boolean {
+  const e = err as { code?: number; statusCode?: number; message?: unknown; body?: unknown } | null;
+  if (!e || (e.code !== 403 && e.statusCode !== 403)) return false;
+  const body = typeof e.body === "string" ? e.body : JSON.stringify(e.body ?? "");
+  return /exceeded quota/i.test(`${String(e.message ?? "")} ${body}`);
+}
+
 /** The name of the pod that runs pipeline run `runId`. */
 const pipelinePodName = (runId: string): string => `daboss-pl-${rfc1123(runId)}`;
 
