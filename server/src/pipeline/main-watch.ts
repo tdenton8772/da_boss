@@ -6,12 +6,18 @@
  * active repo's main HEAD; when it moves, it runs the repo's test phases on
  * main and notifies loudly if they fail. State lives in app_settings
  * (`main_watch:<repo>`), so it survives restarts and never double-launches.
+ *
+ * One sweep per repo at a time: a launch can wait minutes on an image build, and
+ * a second sweep reading the half-updated state would launch the same phases
+ * again and overwrite the first one's saved run ids. A tick that finds a repo's
+ * sweep still going skips that repo.
  */
 import { nanoid } from "nanoid";
 import * as queries from "../db/queries.js";
 import { getCipher } from "../crypto/cipher.js";
 import { getBranchHead, getCommitMessage, setCommitStatus, isRetryableStatus, type CommitState } from "../forge/github.js";
-import { resolvePhase, launchResolved, listTestPhases } from "./service.js";
+import { resolvePhase, launchResolved, listTestPhases, ensurePhaseImages } from "./service.js";
+import { pipelineRunPodExists } from "../agent/pod-dispatcher.js";
 import { sendNotification } from "../notifications/ntfy.js";
 import { prewarmRepoImage } from "../agent/image-prewarm.js";
 import { config } from "../config.js";
@@ -38,6 +44,12 @@ export interface WatchState {
   runIds: string[];
   /** Phases of `sha` not launched yet (max-parallel cap). */
   queued?: string[];
+  /** Runs in `runIds` whose launch hasn't returned yet (it may be waiting on an image
+   *  build). Only a sweep launches, one at a time, so an id still here when a sweep
+   *  STARTS was left by a process that stopped mid-launch (see recoverInterruptedLaunches). */
+  launching?: string[];
+  /** The images `sha`'s phases need have been built (or found) once, for all of them. */
+  imagesReady?: boolean;
   /** A newer head seen while `sha` was testing or settling, and when first seen. */
   nextSha?: string;
   nextSeenAt?: number;
@@ -166,26 +178,123 @@ function withUnposted(state: WatchState, unposted: UnpostedStatus[]): WatchState
 /** The statuses a replaced state still owes the host, for the state that replaces it. */
 const owed = (prev: WatchState | null): Pick<WatchState, "unposted"> => (prev?.unposted?.length ? { unposted: prev.unposted } : {});
 
-/** Start one phase of `sha` on main. A phase that can't be resolved/launched is
- *  recorded as an `error` run, so the head still concludes (red) instead of
- *  re-launching every sweep. */
-async function launchOne(repoUrl: string, userId: string, sha: string, phase: string, token: string): Promise<string> {
-  const runId = `run_${nanoid(12)}`;
-  await queries.insertPipelineRun({ id: runId, repoUrl, ref: "main", phase, status: "pending", createdByUserId: userId, agentId: null });
-  try {
-    const r = await resolvePhase(userId, repoUrl, sha, phase);
-    await launchResolved(runId, repoUrl, "main", r, sha);
-    await postStatus(repoUrl, sha, token, phase, "pending", "running", runId, false);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : (err as { message?: string })?.message ?? String(err);
-    await queries.updatePipelineRun(runId, { status: "error", log: `main-watch could not launch ${phase} @ ${sha.slice(0, 7)}: ${msg}`, completed: true });
+const errorText = (err: unknown): string =>
+  err instanceof Error ? err.message : (err as { message?: string })?.message ?? String(err);
+
+/** Start `phases` (queued phases of `st.sha`) and save `st` as it goes.
+ *  - Each phase leaves the queue and gets its run row and id in the saved state
+ *    BEFORE anything slow, so it reads as in flight (not as still queued) to
+ *    whatever looks next, however long its launch takes.
+ *  - The head's images are built once, for every phase still to run, before the
+ *    first pod is created: no later launch waits on a build.
+ *  - A phase that can't be resolved or launched becomes an `error` run, so the head
+ *    still concludes (red) instead of re-launching every sweep. */
+async function startPhases(repoUrl: string, userId: string, token: string, st: WatchState, phases: string[]): Promise<void> {
+  if (phases.length === 0) return;
+  const sha = st.sha;
+  const insertRun = (id: string, phase: string) =>
+    queries.insertPipelineRun({ id, repoUrl, ref: "main", phase, status: "pending", createdByUserId: userId, agentId: null });
+  const failRun = (id: string, phase: string, why: string) =>
+    queries.updatePipelineRun(id, { status: "error", log: `main-watch could not launch ${phase} @ ${sha.slice(0, 7)}: ${why}`, completed: true });
+
+  const batch = phases.map((phase) => ({ phase, runId: `run_${nanoid(12)}` }));
+  for (const b of batch) await insertRun(b.runId, b.phase);
+  st.queued = (st.queued ?? []).filter((p) => !phases.includes(p));
+  st.runIds.push(...batch.map((b) => b.runId));
+  st.launching = [...(st.launching ?? []), ...batch.map((b) => b.runId)];
+  await saveState(repoUrl, st);
+
+  let imageErrors: Record<string, string> = {};
+  if (!st.imagesReady) {
+    try {
+      imageErrors = await ensurePhaseImages(repoUrl, sha, "main", [...phases, ...st.queued], token);
+      st.imagesReady = true;
+    } catch (err) {
+      // Couldn't even read the pipeline file: each launch checks its own images, as before.
+      logger.warn({ repoUrl, head: sha.slice(0, 7), err: errorText(err) }, "main-watch: images not resolved up front");
+    }
+    // A queued phase whose image can't be built will never run: record that now.
+    for (const phase of st.queued.filter((p) => imageErrors[p])) {
+      const runId = `run_${nanoid(12)}`;
+      await insertRun(runId, phase);
+      await failRun(runId, phase, imageErrors[phase]);
+      st.runIds.push(runId);
+    }
+    st.queued = st.queued.filter((p) => !imageErrors[p]);
+    await saveState(repoUrl, st);
   }
-  return runId;
+
+  for (const { phase, runId } of batch) {
+    try {
+      if (imageErrors[phase]) throw new Error(imageErrors[phase]);
+      const r = await resolvePhase(userId, repoUrl, sha, phase);
+      await launchResolved(runId, repoUrl, "main", r, sha, { imagesReady: st.imagesReady === true });
+      await postStatus(repoUrl, sha, token, phase, "pending", "running", runId, false);
+    } catch (err) {
+      await failRun(runId, phase, errorText(err));
+    }
+    st.launching = st.launching!.filter((id) => id !== runId);
+    if (st.launching.length === 0) delete st.launching;
+    await saveState(repoUrl, st);
+  }
+}
+
+/** Runs still marked as launching when a sweep starts: the process that was launching
+ *  them stopped (a restart during an image build, an error part-way). One that has
+ *  left "pending", or whose pod exists, did launch and runs its own course. One with
+ *  no pod never launched: it is closed as aborted and its phase goes back to the
+ *  front of the queue, so a restart re-launches it instead of leaving the head
+ *  waiting on a run nothing will ever finish. */
+async function recoverInterruptedLaunches(repoUrl: string, st: WatchState): Promise<WatchState> {
+  const requeue: string[] = [];
+  let runIds = st.runIds;
+  for (const id of st.launching ?? []) {
+    const run = await queries.getPipelineRun(id);
+    if (!run || run.status !== "pending") continue;
+    if (await pipelineRunPodExists(id)) continue;
+    await queries.updatePipelineRun(id, {
+      status: "aborted",
+      log: `main-watch: the launch of ${run.phase} @ ${st.sha.slice(0, 7)} was interrupted before its pod was created; the phase was queued again.`,
+      completed: true,
+    });
+    runIds = runIds.filter((r) => r !== id);
+    requeue.push(run.phase);
+    logger.warn({ repoUrl, head: st.sha.slice(0, 7), phase: run.phase, runId: id }, "main-watch: interrupted launch queued again");
+  }
+  const { launching: _done, ...rest } = st;
+  const next: WatchState = { ...rest, runIds, queued: [...requeue, ...(st.queued ?? [])] };
+  await saveState(repoUrl, next);
+  return next;
+}
+
+/** Repos with a sweep in progress, and when each started. */
+const sweeping = new Map<string, number>();
+/** A sweep this old is worth a warning each time a tick skips it (a build can take a while; this long is unusual). */
+const SLOW_SWEEP_WARN_MS = 60 * 60 * 1000;
+
+/** Sweep one repo unless a sweep of it is still going (a launch can wait minutes on
+ *  an image build, far longer than the interval between ticks). Returns whether
+ *  this call swept. Exported for tests. */
+export async function sweepRepo(repoUrl: string, userId: string): Promise<boolean> {
+  const started = sweeping.get(repoUrl);
+  if (started !== undefined) {
+    if (Date.now() - started > SLOW_SWEEP_WARN_MS) {
+      logger.warn({ repoUrl, minutes: Math.round((Date.now() - started) / 60_000) }, "main-watch: a sweep of this repo has been going for a long time; skipping until it returns");
+    }
+    return false;
+  }
+  sweeping.set(repoUrl, Date.now());
+  try {
+    await sweepRepoOnce(repoUrl, userId);
+    return true;
+  } finally {
+    sweeping.delete(repoUrl);
+  }
 }
 
 /** One repo, one sweep. Separated so a repo that throws (bad credential, GitHub
- *  down) can't take out the other repos' sweep. Exported for tests. */
-export async function sweepRepo(repoUrl: string, userId: string): Promise<void> {
+ *  down) can't take out the other repos' sweep. */
+async function sweepRepoOnce(repoUrl: string, userId: string): Promise<void> {
   const cred = await queries.getUserGitCredential(userId);
   if (!cred) return;
   const token = await getCipher().decrypt({ ciphertext: cred.ciphertext, nonce: cred.nonce, keyRef: cred.key_ref });
@@ -209,6 +318,7 @@ export async function sweepRepo(repoUrl: string, userId: string): Promise<void> 
     state = { ...state, nextSha: head, nextSeenAt: now };
     await saveState(repoUrl, state);
   }
+  if (state?.status === "testing" && state.launching?.length) state = await recoverInterruptedLaunches(repoUrl, state);
   const runs = state?.status === "testing"
     ? (await Promise.all(state.runIds.map((id) => queries.getPipelineRun(id)))).flatMap((r) => (r ? [r] : []))
     : [];
@@ -235,28 +345,16 @@ export async function sweepRepo(repoUrl: string, userId: string): Promise<void> 
       const cap = opts.maxParallel > 0 ? opts.maxParallel : phases.length;
       const first = phases.slice(0, cap), queued = phases.slice(cap);
       for (const phase of queued) await postStatus(repoUrl, head, token, phase, "pending", "queued", undefined, false);
-      // Save before launching: a crash mid-launch must not re-launch on the next sweep.
       const st: WatchState = { sha: head, status: "testing", runIds: [], queued: [...first, ...queued], ...owed(state) };
-      await saveState(repoUrl, st);
-      for (const phase of first) {
-        st.runIds.push(await launchOne(repoUrl, userId, head, phase, token));
-        st.queued = st.queued!.filter((p) => p !== phase);
-        await saveState(repoUrl, st);
-      }
+      await startPhases(repoUrl, userId, token, st, first);
       logger.info({ repoUrl, head: head.slice(0, 7), phases, queued }, "Main moved — testing it");
       return;
     }
     case "fill": {
       const st = state!;
       const cap = opts.maxParallel > 0 ? opts.maxParallel : Infinity;
-      let free = cap - runs.filter((r) => !isTerminal(r)).length;
-      while (free-- > 0 && st.queued!.length) {
-        const phase = st.queued![0];
-        st.queued = st.queued!.slice(1);
-        await saveState(repoUrl, st);
-        st.runIds.push(await launchOne(repoUrl, userId, st.sha, phase, token));
-        await saveState(repoUrl, st);
-      }
+      const free = cap - runs.filter((r) => !isTerminal(r)).length;
+      await startPhases(repoUrl, userId, token, st, st.queued!.slice(0, free));
       return;
     }
     case "conclude": {

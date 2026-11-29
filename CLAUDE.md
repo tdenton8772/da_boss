@@ -71,7 +71,7 @@ MCP clients ──POST /mcp──▶                 │                       �
 | `pipeline/completion.ts` | `LISTEN daboss_pipeline_done` → PR comment, ready-on-green, land-on-pass merge, propose deploy |
 | `pipeline/review-agent.ts` / `review-logic.ts` / `review.ts` | Review AGENT dispatch (`review_agent` role — inherits the reviewed agent's model by default), verdict extraction (`reviewer` role) → `merge|fix|hold`; fork PRs via `refs/pull/N/head` (untrusted) |
 | `pipeline/deploy-agent.ts` | Deploy agent dispatch, branch→staging deploys, deploy-run reconciliation |
-| `pipeline/main-watch.ts` | Polls active repos' main HEAD; re-runs test phases when it moves (manual merges bypass da_boss) |
+| `pipeline/main-watch.ts` | Polls active repos' main HEAD; re-runs test phases when it moves (manual merges bypass da_boss). One sweep per repo at a time; a phase is recorded in flight before its launch, and a head's images are built once before its first pod |
 | `pipeline/scheduler.ts` | `schedule: nightly` phase sweeps |
 | `dev/config.ts` / `manifest.ts` / `dev-env.ts` / `handback.ts` | **Dev environments**: parse a repo's `.daboss/dev.yaml`; build the dev Deployment + in-pod scripts (clone/setup/start/sync — git token on stdin only) + the human's port-forward/copy commands + a local-Claude prompt; lifecycle (start → provision in background, sync, extend, stop, expiry reaper); hand-back = ensure PR + run gates + queue review |
 | `worker/index.ts` | Pod-side agent loop: clone, SDK loop, DB-mediated permissions, steer listener, uploads → `/work/uploads`, plan capture from `~/.claude/plans`, auto-commit + push + draft PR per turn, `WORKER_SCRIPT` scripted mode |

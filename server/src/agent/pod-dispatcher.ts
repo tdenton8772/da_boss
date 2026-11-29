@@ -598,7 +598,7 @@ export async function launchPipelineRunner(opts: {
   // snapshot). Rides in the pod Secret, surfaced as a mounted file, never env.
   seedArtifact?: string;
 }): Promise<void> {
-  const name = `daboss-pl-${rfc1123(opts.runId)}`;
+  const name = pipelinePodName(opts.runId);
   const secretName = `${name}-cred`;
   const secretData: Record<string, string> = { ...opts.secrets };
   if (opts.gitToken) secretData.GIT_TOKEN = opts.gitToken;
@@ -748,6 +748,23 @@ export async function launchPipelineRunner(opts: {
     logger.info({ runId: opts.runId, pod: name, image: opts.image || WORKER_IMAGE }, "Launched pipeline runner");
   } catch (err) {
     if (hasSecret) await deleteNamespacedSecretSafe(secretName);
+    throw err;
+  }
+}
+
+/** The name of the pod that runs pipeline run `runId`. */
+const pipelinePodName = (runId: string): string => `daboss-pl-${rfc1123(runId)}`;
+
+/** Whether the pod of pipeline run `runId` exists (in any phase). Tells a launch
+ *  that never got as far as creating its pod from one whose pod just hasn't
+ *  reported yet. Throws when the cluster can't be asked. */
+export async function pipelineRunPodExists(runId: string): Promise<boolean> {
+  try {
+    await api().readNamespacedPod({ name: pipelinePodName(runId), namespace: NAMESPACE });
+    return true;
+  } catch (err: unknown) {
+    const e = err as { code?: number; statusCode?: number };
+    if (e.code === 404 || e.statusCode === 404) return false;
     throw err;
   }
 }

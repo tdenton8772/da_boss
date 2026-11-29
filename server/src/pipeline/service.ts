@@ -8,7 +8,7 @@ import * as queries from "../db/queries.js";
 import { getCipher } from "../crypto/cipher.js";
 import { getFileContents, getRepoAccess } from "../forge/github.js";
 import { launchPipelineRunner } from "../agent/pod-dispatcher.js";
-import { ensurePipelineImages } from "../agent/image-builder.js";
+import { ensurePipelineImages, imagesToEnsure } from "../agent/image-builder.js";
 import { parsePipeline, PIPELINE_PATH, isTestPhase, applyTrustedPolicy, TRUSTED_REF, type PipelinePhase } from "./config.js";
 import { produceReview } from "./review.js";
 import { logger } from "../utils/logger.js";
@@ -86,21 +86,61 @@ export async function resolvePhase(
   return { ph, secrets, gitToken, seedArtifact };
 }
 
-export async function launchResolved(runId: string, repoUrl: string, ref: string | undefined, r: ResolvedPhase, sha?: string): Promise<void> {
+export async function launchResolved(
+  runId: string, repoUrl: string, ref: string | undefined, r: ResolvedPhase, sha?: string,
+  opts?: { imagesReady?: boolean }
+): Promise<void> {
   // Build any toolchain images the phase declares a `build:` for, if they're missing
   // from the registry (kaniko); reuse them if present. Keeps image definitions in the
   // repo and self-bootstraps a fresh registry. A build failure fails the launch — the
-  // phase can't run without its image.
-  await ensurePipelineImages(r.ph, {
-    repoUrl, ref, gitToken: r.gitToken,
-    onProgress: (msg) => logger.info({ runId, msg }, "pipeline image build"),
-  });
+  // phase can't run without its image. A caller that already did this for the whole
+  // commit (ensurePhaseImages) passes imagesReady, so no launch waits on a build.
+  if (!opts?.imagesReady) {
+    await ensurePipelineImages(r.ph, {
+      repoUrl, ref, gitToken: r.gitToken,
+      onProgress: (msg) => logger.info({ runId, msg }, "pipeline image build"),
+    });
+  }
   await launchPipelineRunner({
     runId, repoUrl, ref, sha: sha ?? null, command: r.ph.command, image: r.ph.image ?? null,
     params: r.ph.params || {}, secrets: r.secrets, gitToken: r.gitToken,
     services: r.ph.services, serviceAccount: r.ph.service_account, size: r.ph.size ?? null,
     seedArtifact: r.seedArtifact,
   });
+}
+
+/** Build (or find) the images that `phaseNames` declare a `build:` for in the pipeline
+ *  file at `fileRef`, each distinct image ONCE, before any of the phases launches.
+ *  The builds use `buildRef`, like a launch's own. Returns phase name → why its image
+ *  could not be built, for the phases that can't run; a phase the file doesn't have
+ *  (or a file that can't be read or parsed) is left for its launch to report. */
+export async function ensurePhaseImages(
+  repoUrl: string, fileRef: string | undefined, buildRef: string | undefined, phaseNames: string[], gitToken: string
+): Promise<Record<string, string>> {
+  const failed: Record<string, string> = {};
+  const yamlText = await getFileContents(repoUrl, PIPELINE_PATH, fileRef, gitToken);
+  if (!yamlText) return failed;
+  let phases: Record<string, PipelinePhase>;
+  try { phases = parsePipeline(yamlText).phases; } catch { return failed; }
+  const outcome = new Map<string, string | null>(); // image → build error (null = it exists)
+  for (const name of phaseNames) {
+    for (const { image, build } of phases[name] ? imagesToEnsure(phases[name]) : []) {
+      if (!outcome.has(image)) {
+        try {
+          await ensurePipelineImages({ image, build }, {
+            repoUrl, ref: buildRef, gitToken,
+            onProgress: (msg) => logger.info({ repoUrl, image, msg }, "pipeline image build"),
+          });
+          outcome.set(image, null);
+        } catch (err) {
+          outcome.set(image, err instanceof Error ? err.message : String(err));
+        }
+      }
+      const error = outcome.get(image);
+      if (error && !failed[name]) failed[name] = `image ${image} could not be built: ${error}`;
+    }
+  }
+  return failed;
 }
 
 /** Resolve + create the run + launch (or, for gate:human, produce a review and

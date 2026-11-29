@@ -8,7 +8,14 @@ const h = vi.hoisted(() => ({
   head: "",
   message: "a change",
   phases: [] as string[],
-  launched: [] as Array<{ runId: string; phase: string; sha?: string }>,
+  launched: [] as Array<{ runId: string; phase: string; sha?: string; imagesReady?: boolean }>,
+  /** Each "build this head's images" pass: the repo and the phases it covered. */
+  imagePasses: [] as Array<{ repoUrl: string; fileRef: string; buildRef: string; phases: string[] }>,
+  /** What an image pass waits on (a build in progress), and what it reports as unbuildable. */
+  imageBuild: (_repoUrl: string): Promise<void> | void => {},
+  imageErrors: {} as Record<string, string>,
+  /** Run ids whose pod exists in the cluster. */
+  pods: new Set<string>(),
   notes: [] as string[],
   /** Every status post the host received, in order. */
   posts: [] as Array<{ sha: string; context: string; state: string }>,
@@ -19,10 +26,17 @@ const h = vi.hoisted(() => ({
 vi.mock("../src/pipeline/service.js", () => ({
   listTestPhases: async () => h.phases,
   resolvePhase: async (_userId: string, _repoUrl: string, _ref: string, phase: string) => ({ ph: { command: "true" }, secrets: {}, gitToken: "t", phase }),
-  launchResolved: async (runId: string, _repoUrl: string, _ref: string, r: { phase: string }, sha?: string) => {
-    h.launched.push({ runId, phase: r.phase, sha });
+  launchResolved: async (runId: string, _repoUrl: string, _ref: string, r: { phase: string }, sha?: string, opts?: { imagesReady?: boolean }) => {
+    h.launched.push({ runId, phase: r.phase, sha, imagesReady: opts?.imagesReady });
+    h.pods.add(runId);
+  },
+  ensurePhaseImages: async (repoUrl: string, fileRef: string, buildRef: string, phases: string[]) => {
+    h.imagePasses.push({ repoUrl, fileRef, buildRef, phases });
+    await h.imageBuild(repoUrl);
+    return h.imageErrors;
   },
 }));
+vi.mock("../src/agent/pod-dispatcher.js", () => ({ pipelineRunPodExists: async (runId: string) => h.pods.has(runId) }));
 vi.mock("../src/forge/github.js", async (original) => ({
   ...(await original<typeof import("../src/forge/github.js")>()),
   getBranchHead: async () => h.head,
@@ -34,6 +48,7 @@ vi.mock("../src/notifications/ntfy.js", () => ({ sendNotification: async (title:
 import * as queries from "../src/db/queries.js";
 import { LocalAesCipher, setCipher } from "../src/crypto/cipher.js";
 import { config } from "../src/config.js";
+import { getPool } from "../src/db/index.js";
 import { sweepRepo, type WatchState } from "../src/pipeline/main-watch.js";
 
 const REPO = "https://github.com/example/app";
@@ -42,7 +57,20 @@ const KEY = Buffer.alloc(32, 5).toString("base64");
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
 
-const sweep = () => sweepRepo(REPO, USER);
+const sweep = () => { const p = sweepRepo(REPO, USER); sweeps.push(p.catch(() => {})); return p; };
+const runsOf = async (repoUrl = REPO) =>
+  (await getPool().query<{ id: string; phase: string; status: string; log: string | null }>(
+    "SELECT id, phase, status, log FROM pipeline_runs WHERE repo_url = $1", [repoUrl])).rows;
+/** A promise to hold something open with, and the call that lets it go. Whatever a
+ *  failed test left held is let go after it, so no sweep stays in flight into the next test. */
+const held: Array<() => void> = [];
+const sweeps: Array<Promise<unknown>> = [];
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve = () => {};
+  const promise = new Promise<void>((r) => { resolve = r; });
+  held.push(resolve);
+  return { promise, resolve };
+}
 const getState = async (): Promise<WatchState> => JSON.parse((await queries.getAppSetting(`main_watch:${REPO}`))!);
 const setState = (st: WatchState) => queries.setAppSetting(`main_watch:${REPO}`, JSON.stringify(st));
 const postsFor = (context: string, sha = SHA_A) => h.posts.filter((p) => p.context === context && p.sha === sha);
@@ -67,7 +95,10 @@ beforeEach(async () => {
   setCipher(new LocalAesCipher(KEY));
   await queries.createUser({ id: USER, email: "watch@example.test" });
   await queries.upsertUserGitCredential(USER, await new LocalAesCipher(KEY).encrypt("token"));
-  Object.assign(h, { head: SHA_A, message: "a change", phases: [], launched: [], notes: [], posts: [], answer: () => 201 });
+  Object.assign(h, {
+    head: SHA_A, message: "a change", phases: [], launched: [], notes: [], posts: [], answer: () => 201,
+    imagePasses: [], imageBuild: () => {}, imageErrors: {}, pods: new Set<string>(),
+  });
   Object.assign(config, { commitStatus: true, commitStatusRetrySeconds: [0, 0], publicUrl: "", mainWatchSettleSeconds: 0, mainWatchMaxParallel: 0 });
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: { body?: string }) => {
     const m = /\/statuses\/([0-9a-f]+)$/.exec(String(url));
@@ -81,7 +112,9 @@ beforeEach(async () => {
   }));
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const release of held.splice(0)) release();
+  await Promise.all(sweeps.splice(0));
   setCipher(null);
   vi.unstubAllGlobals();
   Object.assign(config, {
@@ -189,5 +222,154 @@ describe("concluding: a final commit status the host didn't take", () => {
     await sweep();
     expect(h.posts).toHaveLength(0);
     expect((await getState()).status).toBe("green");
+  });
+});
+
+describe("launching while an image is still building", () => {
+  it("ticks during the build launch nothing more: each phase runs once", async () => {
+    h.phases = ["test-api", "test-web", "test-docs"];
+    const build = deferred(), building = deferred();
+    h.imageBuild = () => { building.resolve(); return build.promise; };
+
+    const first = sweep();
+    await building.promise;
+
+    // Before the build returns, every phase already reads as in flight: off the
+    // queue, with a run row and its id in the saved state. No pod exists yet.
+    const during = await getState();
+    expect(during.queued).toEqual([]);
+    expect(during.runIds).toHaveLength(3);
+    expect(during.launching).toEqual(during.runIds);
+    expect((await runsOf()).map((r) => [r.phase, r.status]).sort()).toEqual([["test-api", "pending"], ["test-docs", "pending"], ["test-web", "pending"]]);
+    expect(h.launched).toEqual([]);
+
+    // The timer keeps ticking while the build runs.
+    expect(await sweep()).toBe(false);
+    expect(await sweep()).toBe(false);
+    expect(await getState()).toEqual(during);
+
+    build.resolve();
+    expect(await first).toBe(true);
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api", "test-web", "test-docs"]);
+    expect(await runsOf()).toHaveLength(3);
+    const after = await getState();
+    expect(after.runIds).toEqual(during.runIds);
+    expect(after.launching).toBeUndefined();
+
+    // And the sweeps after it wait on those three runs.
+    expect(await sweep()).toBe(true);
+    expect(h.launched).toHaveLength(3);
+    expect(await runsOf()).toHaveLength(3);
+  });
+
+  it("holds the parallel cap through a build, and builds a head's images once for all its phases", async () => {
+    h.phases = ["test-api", "test-web", "test-docs"];
+    config.mainWatchMaxParallel = 2;
+    const build = deferred(), building = deferred();
+    h.imageBuild = () => { building.resolve(); return build.promise; };
+
+    const first = sweep();
+    await building.promise;
+    expect(await sweep()).toBe(false);
+    build.resolve();
+    await first;
+
+    // One image pass, for the launched AND the queued phases, at the head's commit, before any pod.
+    expect(h.imagePasses).toEqual([{ repoUrl: REPO, fileRef: SHA_A, buildRef: "main", phases: ["test-api", "test-web", "test-docs"] }]);
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api", "test-web"]);
+    let st = await getState();
+    expect(st.queued).toEqual(["test-docs"]);
+    expect(st.imagesReady).toBe(true);
+
+    await sweep(); // both slots taken
+    expect(h.launched).toHaveLength(2);
+
+    // A slot frees: the queued phase starts with no second image pass and no build of its own.
+    await queries.updatePipelineRun(st.runIds[0], { status: "passed", completed: true });
+    await sweep();
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api", "test-web", "test-docs"]);
+    expect(h.imagePasses).toHaveLength(1);
+    expect(h.launched.every((l) => l.imagesReady === true && l.sha === SHA_A)).toBe(true);
+    st = await getState();
+    expect(st.queued).toEqual([]);
+    expect(st.runIds).toHaveLength(3);
+  });
+
+  it("a build of one repo doesn't hold up another repo's sweep", async () => {
+    const OTHER = "https://github.com/example/other";
+    h.phases = ["test"];
+    const build = deferred(), building = deferred();
+    h.imageBuild = (repoUrl) => { if (repoUrl === REPO) { building.resolve(); return build.promise; } };
+
+    const first = sweep();
+    await building.promise;
+    expect(await sweepRepo(OTHER, USER)).toBe(true);
+    expect((await runsOf(OTHER)).map((r) => r.phase)).toEqual(["test"]);
+    build.resolve();
+    await first;
+  });
+
+  it("a phase whose image can't be built is an error run (queued ones too); the rest launch", async () => {
+    h.phases = ["test-api", "test-web", "test-docs"];
+    config.mainWatchMaxParallel = 2;
+    h.imageErrors = { "test-web": "image tools:1 could not be built: no such Dockerfile", "test-docs": "image tools:1 could not be built: no such Dockerfile" };
+
+    await sweep();
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api"]);
+    const runs = await runsOf();
+    expect(runs.map((r) => [r.phase, r.status]).sort()).toEqual([["test-api", "pending"], ["test-docs", "error"], ["test-web", "error"]]);
+    expect(runs.find((r) => r.phase === "test-docs")?.log).toContain("could not be built: no such Dockerfile");
+    const st = await getState();
+    expect(st.queued).toEqual([]);
+    expect(st.runIds).toHaveLength(3);
+
+    // The head concludes red with a final status for every phase.
+    await queries.updatePipelineRun(runs.find((r) => r.phase === "test-api")!.id, { status: "passed", completed: true });
+    await sweep();
+    expect((await getState()).status).toBe("red");
+    expect(h.posts.filter((p) => p.state !== "pending").map((p) => [p.context, p.state]).sort())
+      .toEqual([["daboss/test-api", "success"], ["daboss/test-docs", "error"], ["daboss/test-web", "error"]]);
+  });
+
+  it("when the image pass itself fails, each launch checks its own images as before", async () => {
+    h.phases = ["test"];
+    h.imageBuild = () => { throw new Error("git host unreachable"); };
+    await sweep();
+    expect(h.launched).toMatchObject([{ phase: "test", imagesReady: false }]);
+    expect((await getState()).imagesReady).toBeUndefined();
+  });
+});
+
+describe("a launch interrupted by a restart", () => {
+  it("is queued again when its pod was never created, and left alone when it was", async () => {
+    // What a process stopped mid-build leaves behind: runs recorded as launching, still pending.
+    await queries.insertPipelineRun({ id: "run_never", repoUrl: REPO, ref: "main", phase: "test-api", status: "pending", createdByUserId: USER });
+    await queries.insertPipelineRun({ id: "run_started", repoUrl: REPO, ref: "main", phase: "test-web", status: "pending", createdByUserId: USER });
+    h.pods.add("run_started");
+    await setState({ sha: SHA_A, status: "testing", runIds: ["run_never", "run_started"], launching: ["run_never", "run_started"], queued: ["test-docs"] });
+
+    await sweep();
+
+    const never = (await runsOf()).find((r) => r.id === "run_never")!;
+    expect(never.status).toBe("aborted");
+    expect(never.log).toContain("interrupted");
+    expect((await queries.getPipelineRun("run_started"))?.status).toBe("pending");
+    // test-api is launched again (first), then the phase that was still queued.
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api", "test-docs"]);
+    const st = await getState();
+    expect(st.runIds).not.toContain("run_never");
+    expect(st.runIds).toContain("run_started");
+    expect(st.runIds).toHaveLength(3);
+    expect(st.launching).toBeUndefined();
+    expect(st.queued).toEqual([]);
+  });
+
+  it("a run that already reported in is not touched", async () => {
+    await queries.insertPipelineRun({ id: "run_going", repoUrl: REPO, ref: "main", phase: "test", status: "running", createdByUserId: USER });
+    await setState({ sha: SHA_A, status: "testing", runIds: ["run_going"], launching: ["run_going"], queued: [] });
+    await sweep();
+    expect((await queries.getPipelineRun("run_going"))?.status).toBe("running");
+    expect(h.launched).toEqual([]);
+    expect((await getState()).launching).toBeUndefined();
   });
 });
