@@ -608,6 +608,9 @@ export async function launchPipelineRunner(opts: {
   services?: Array<{ image: string; name?: string; port?: number; env?: Record<string, string> }>;
   serviceAccount?: string; // KSA the pod runs as (Workload Identity for deploy phases)
   size?: string | null; // phase `size:` → the task container's resources from the size presets
+  // Phase `timeout_minutes:` → how long the recorder waits for the phase (split pod).
+  // Absent: the global limit (config.pipelineTimeoutMinutes).
+  timeoutMinutes?: number | null;
   // Bytes for the $DABOSS_SEED file (an upstream phase's artifact — e.g. a data
   // snapshot). Rides in the pod Secret, surfaced as a mounted file, never env.
   seedArtifact?: string;
@@ -713,7 +716,10 @@ export async function launchPipelineRunner(opts: {
             image: WORKER_IMAGE,
             imagePullPolicy: "IfNotPresent",
             command: ["node", "dist/pipeline/recorder.js"],
-            env: [{ name: "RUN_ID", value: opts.runId }, { name: "WORK_DIR", value: "/work" }, dbEnv],
+            env: [
+              { name: "RUN_ID", value: opts.runId }, { name: "WORK_DIR", value: "/work" }, dbEnv,
+              { name: "PIPELINE_TIMEOUT_MINUTES", value: String(opts.timeoutMinutes ?? config.pipelineTimeoutMinutes) },
+            ],
             volumeMounts: [{ name: "work", mountPath: "/work" }],
             resources: { requests: { cpu: "50m", memory: "128Mi" }, limits: { memory: "256Mi" } },
           },

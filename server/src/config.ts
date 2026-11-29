@@ -73,6 +73,9 @@ export const config = {
     .split(",").map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => Number.isFinite(n) && n >= 0 && n <= 300),
   // Link from a commit status back to da_boss (optional).
   publicUrl: (process.env.DABOSS_PUBLIC_URL || "").replace(/\/$/, ""),
+  // How long a pipeline phase that runs in its own image may take before its run
+  // is failed as timed out, unless the phase sets `timeout_minutes` in the pipeline file.
+  pipelineTimeoutMinutes: parseInt(process.env.PIPELINE_TIMEOUT_MINUTES || "60", 10) || 60,
   // A finished pipeline pod (Succeeded or Failed) is kept this long before the
   // reaper deletes it, so its log can still be read (`kubectl logs`). Its run is
   // recorded and its credential secret deleted at once, whatever this is. A finished

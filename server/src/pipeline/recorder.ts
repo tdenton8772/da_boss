@@ -18,6 +18,7 @@ import { existsSync } from "node:fs";
 import { initDb, closeDb } from "../db/index.js";
 import * as queries from "../db/queries.js";
 import { logger } from "../utils/logger.js";
+import { phaseTimeoutMs, waitForFile } from "./phase-timeout.js";
 
 const RUN_ID = process.env.RUN_ID;
 const WORK_DIR = process.env.WORK_DIR || "/work";
@@ -26,7 +27,9 @@ const MAX = 200_000;
 // Artifacts cap higher than logs: an artifact may seed a downstream phase
 // (artifact_from) — truncation would corrupt it. Matches MAX_SEED_BYTES.
 const MAX_ARTIFACT = 900_000;
-const TIMEOUT_MS = (Number(process.env.PIPELINE_TIMEOUT_MINUTES) || 60) * 60_000;
+// The phase's own `timeout_minutes`, else the boss's global setting (set on this
+// container by the pod dispatcher), else 60.
+const TIMEOUT_MS = phaseTimeoutMs(process.env.PIPELINE_TIMEOUT_MINUTES);
 
 async function main(): Promise<void> {
   if (!RUN_ID) throw new Error("RUN_ID is required");
@@ -34,14 +37,10 @@ async function main(): Promise<void> {
   await queries.updatePipelineRun(RUN_ID, { status: "running" });
 
   // Wait for the toolchain container to write its exit file.
-  const start = Date.now();
-  while (!existsSync(`${DIR}/exit`)) {
-    if (Date.now() - start > TIMEOUT_MS) {
-      await queries.updatePipelineRun(RUN_ID, { status: "failed", log: "phase timed out", completed: true });
-      await closeDb();
-      process.exit(1);
-    }
-    await new Promise((r) => setTimeout(r, 1500));
+  if (!(await waitForFile(`${DIR}/exit`, TIMEOUT_MS))) {
+    await queries.updatePipelineRun(RUN_ID, { status: "failed", log: `phase timed out after ${Math.round(TIMEOUT_MS / 60_000)} minutes`, completed: true });
+    await closeDb();
+    process.exit(1);
   }
 
   const exitCode = Number((await readFile(`${DIR}/exit`, "utf8").catch(() => "1")).trim()) || 0;

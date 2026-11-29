@@ -105,6 +105,7 @@ export async function launchResolved(
     runId, repoUrl, ref, sha: sha ?? null, command: r.ph.command, image: r.ph.image ?? null,
     params: r.ph.params || {}, secrets: r.secrets, gitToken: r.gitToken,
     services: r.ph.services, serviceAccount: r.ph.service_account, size: r.ph.size ?? null,
+    timeoutMinutes: r.ph.timeout_minutes ?? null,
     seedArtifact: r.seedArtifact,
   });
 }
