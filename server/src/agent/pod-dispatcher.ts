@@ -820,25 +820,33 @@ export async function deleteUserWorkspacePvc(userId: string): Promise<void> {
  *  A run row is inserted before its pod exists, and the pod writes its own terminal
  *  status from inside (pipeline/runner.ts + recorder.ts) — so a non-terminal run is
  *  perfectly normal while its pod is alive, and a boss restart does NOT orphan one.
- *  The orphan case is narrower: the boss-side launch died between the DB insert and
- *  pod creation, leaving a row nothing will ever finish. There is no restore path for
- *  pending runs, and `hasLandInFlight` counts them — so an orphaned land run wedges
- *  that PR permanently, with both the Merge button and POST /merge answering 409 and
- *  no in-product way to clear it (2026-09-23: an unbounded registry existence check
- *  hung exactly there and stalled PR #145's land gate until the row was fixed by hand).
+ *  Two cases leave a row nothing will ever finish:
  *
- *  Reaped only when NO pipeline pod carries the run id and NO kaniko build is in
- *  flight — a phase whose image is still baking legitimately has no pod yet, and
- *  that bake can run for BUILD_TIMEOUT_MS. `aborted` is deliberate: gateTestBatch
- *  acts only on passed/failed, so releasing the gate never fabricates a verdict. */
-export async function reapOrphanedPipelineRuns(): Promise<void> {
+ *  1. The boss-side launch died between the DB insert and pod creation (`pending`,
+ *     no pod). There is no restore path for pending runs, and `hasLandInFlight`
+ *     counts them — so an orphaned land run wedges that PR permanently, with both
+ *     the Merge button and POST /merge answering 409 and no in-product way to clear
+ *     it (2026-09-23: an unbounded registry existence check hung exactly there and
+ *     stalled PR #145's land gate until the row was fixed by hand). Reaped only
+ *     after ORPHAN_RUN_GRACE_MS and when NO kaniko build is in flight — a phase
+ *     whose image is still baking legitimately has no pod yet, and that bake can
+ *     run for BUILD_TIMEOUT_MS.
+ *  2. The run HAD a pod and the pod went away without recording a result: someone
+ *     deleted it, or its node did. Nothing can write the result any more, so the
+ *     run would read "running" until case 1's grace ran out (longer while builds
+ *     are in flight). A run whose pod this process has seen (pipelinePodsSeen)
+ *     and no longer finds is closed at once, saying so. "Seen" rather than the
+ *     run's status, because `running` is also written boss-side before a pod
+ *     exists (a branch deploy). After a restart nothing has been seen yet and
+ *     case 1's rules apply, as before.
+ *
+ *  `aborted` is deliberate: gateTestBatch acts only on passed/failed, so releasing
+ *  the gate never fabricates a verdict. A run that records its own result while a
+ *  sweep is deciding keeps it (abortPipelineRunIfUnfinished). */
+export async function reapOrphanedPipelineRuns(now = Date.now()): Promise<void> {
   try {
-    const stale = await queries.getStalePipelineRuns(new Date(Date.now() - ORPHAN_RUN_GRACE_MS).toISOString());
-    if (stale.length === 0) return;
-    // Any build in flight → a pod-less run may just be waiting on its image. Skip
-    // the whole sweep rather than guess which run the build belongs to.
-    const builds = await api().listNamespacedPod({ namespace: NAMESPACE, labelSelector: "app=daboss-build" }).catch(() => null);
-    if (builds?.items?.length) return;
+    const open = await queries.getStalePipelineRuns(new Date(now).toISOString());
+    if (open.length === 0) { pipelinePodsSeen.clear(); return; }
     const pods = await api().listNamespacedPod({ namespace: NAMESPACE, labelSelector: "app=daboss-pipeline" });
     const driven = new Set(pods.items.map((p) => p.metadata?.annotations?.["daboss.run-id"]).filter(Boolean) as string[]);
     // An agent-managed phase (deploy with `agent: true`) runs in a daboss-agent pod
@@ -849,46 +857,113 @@ export async function reapOrphanedPipelineRuns(): Promise<void> {
       .map((p) => p.metadata?.annotations?.["daboss.agent-id"])
       .filter(Boolean) as string[];
     for (const id of await queries.getAgentDrivenRunIds(liveAgentIds)) driven.add(id);
-    for (const run of stale) {
-      if (driven.has(run.id)) continue;
-      await queries.updatePipelineRun(run.id, {
-        status: "aborted",
-        log: "Orphaned: no pipeline pod and no build in flight. The boss-side launch died between the DB insert and pod creation, and nothing resumes a pending run — terminalized here so it stops reporting as work in progress and releases any land gate waiting on it.",
-        completed: true,
-      });
-      logger.warn({ runId: run.id, phase: run.phase, agentId: run.agent_id }, "Reaped orphaned pipeline run");
+    for (const p of pods.items) notePipelinePodSeen(p);
+    // Only unfinished runs can still lose their pod: forget the rest.
+    const openIds = new Set(open.map((r) => r.id));
+    for (const id of [...pipelinePodsSeen]) if (!openIds.has(id)) pipelinePodsSeen.delete(id);
+    const podless = open.filter((r) => !driven.has(r.id));
+    if (podless.length === 0) return;
+    // Any build in flight → a pod-less pending run may just be waiting on its image.
+    // Leave those rather than guess which run the build belongs to.
+    const builds = await api().listNamespacedPod({ namespace: NAMESPACE, labelSelector: "app=daboss-build" }).catch(() => null);
+    const buildInFlight = Boolean(builds?.items?.length);
+    const graceCutoff = now - ORPHAN_RUN_GRACE_MS;
+    for (const run of podless) {
+      if (pipelinePodsSeen.has(run.id)) {
+        const aborted = await queries.abortPipelineRunIfUnfinished(run.id,
+          "Aborted: the run's pod no longer exists. It was deleted (or its node went away) before the phase recorded a result.");
+        if (aborted) logger.warn({ runId: run.id, phase: run.phase }, "Pipeline run aborted: its pod is gone");
+        pipelinePodsSeen.delete(run.id);
+        continue;
+      }
+      if (buildInFlight || new Date(run.created_at).getTime() >= graceCutoff) continue;
+      const aborted = await queries.abortPipelineRunIfUnfinished(run.id,
+        "Orphaned: no pipeline pod and no build in flight. The boss-side launch died between the DB insert and pod creation, and nothing resumes a pending run — terminalized here so it stops reporting as work in progress and releases any land gate waiting on it.");
+      if (aborted) logger.warn({ runId: run.id, phase: run.phase, agentId: run.agent_id }, "Reaped orphaned pipeline run");
     }
   } catch (err) {
     logger.warn({ err: err instanceof Error ? err.message : String(err) }, "Orphaned pipeline run sweep failed");
   }
 }
 
+/** Runs whose pipeline pod this process has seen in the cluster. A run in here whose
+ *  pod is no longer listed has lost it (reapOrphanedPipelineRuns). */
+const pipelinePodsSeen = new Set<string>();
+function notePipelinePodSeen(pod: k8s.V1Pod): void {
+  const runId = pod.metadata?.annotations?.["daboss.run-id"];
+  if (runId && pod.metadata?.labels?.app === "daboss-pipeline") pipelinePodsSeen.add(runId);
+}
+
+/** When a finished pod's last container stopped, from its container statuses; null
+ *  when the pod doesn't say (evicted before anything ran). */
+export function podFinishedAt(pod: k8s.V1Pod): number | null {
+  const times = [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])]
+    .map((cs) => cs.state?.terminated?.finishedAt)
+    .filter(Boolean)
+    .map((t) => new Date(t as Date | string).getTime())
+    .filter((t) => Number.isFinite(t));
+  return times.length ? Math.max(...times) : null;
+}
+
+/** Finished pipeline pods already dealt with (run recorded, credential secret
+ *  deleted) and waiting out their grace, by pod uid → when first seen finished. */
+const settledPipelinePods = new Map<string, number>();
+
+/** A finished (Succeeded/Failed) pipeline pod.
+ *  At first sight: store what only the pod can still tell us. A run its pod never
+ *  recorded (clone failed, image wouldn't start, recorder killed) is failed with the
+ *  pod's own reason and log tail BEFORE anything is deleted; if that can't be
+ *  stored, the pod is left for the next sweep. Then its credential secret goes.
+ *  After config.pipelinePodGraceSeconds: the pod itself is deleted. Until then its
+ *  log can still be read from outside. Returns the pod's key while it is kept. */
+async function reapFinishedPipelinePod(pod: k8s.V1Pod, now: number): Promise<string | null> {
+  const name = pod.metadata!.name!;
+  const key = pod.metadata?.uid ?? name;
+  if (!settledPipelinePods.has(key)) {
+    if (pod.status?.phase === "Failed") await failUnrecordedPipelineRun(pod, await failedContainerLogTail(pod));
+    await deleteNamespacedSecretSafe(`${name}-cred`);
+    settledPipelinePods.set(key, now);
+  }
+  const finishedAt = podFinishedAt(pod) ?? settledPipelinePods.get(key)!;
+  if (now - finishedAt < config.pipelinePodGraceSeconds * 1000) return key;
+  await api().deleteNamespacedPod({ name, namespace: NAMESPACE });
+  settledPipelinePods.delete(key);
+  logger.info({ pod: name, phase: pod.status?.phase, app: "daboss-pipeline" }, "Reaped finished pod");
+  return null;
+}
+
 /** Delete pods whose worker has exited (Succeeded/Failed) and their cred secrets.
- *  Also backstops cleanup pods that outlived their self-delete. */
-export async function reapFinishedAgentPods(): Promise<void> {
+ *  Also backstops cleanup pods that outlived their self-delete. A finished pipeline
+ *  pod is kept for a grace period first (reapFinishedPipelinePod). */
+export async function reapFinishedAgentPods(now = Date.now()): Promise<void> {
   try {
     const res = await api().listNamespacedPod({
       namespace: NAMESPACE,
       labelSelector: "app in (daboss-agent,daboss-cleanup,daboss-pipeline)",
     });
+    const kept = new Set<string>();
     for (const pod of res.items) {
       const phase = pod.status?.phase;
       const name = pod.metadata?.name;
       const app = pod.metadata?.labels?.app;
       const agentId = pod.metadata?.annotations?.["daboss.agent-id"];
-      if (name && (phase === "Succeeded" || phase === "Failed")) {
-        // A failed pipeline pod's last log lines are the only record of WHY (clone,
-        // image pull…) once it's deleted: read them first.
-        const logTail = phase === "Failed" && app === "daboss-pipeline" ? await failedContainerLogTail(pod) : "";
-        await api().deleteNamespacedPod({ name, namespace: NAMESPACE });
-        // agent pods carry an ephemeral cred secret; pipeline pods carry <name>-cred
-        if (app === "daboss-agent" && agentId) await deleteAgentCredSecret(agentId);
-        if (app === "daboss-pipeline") await deleteNamespacedSecretSafe(`${name}-cred`);
-        logger.info({ pod: name, phase, app }, "Reaped finished pod");
-        if (phase === "Failed" && app === "daboss-pipeline") {
-          await failUnrecordedPipelineRun(pod, logTail).catch((err) =>
-            logger.warn({ pod: name, err: err instanceof Error ? err.message : String(err) }, "Failed-pipeline-pod reconcile failed"));
+      notePipelinePodSeen(pod);
+      if (name && app === "daboss-pipeline" && (phase === "Succeeded" || phase === "Failed")) {
+        // One pod's trouble (its run can't be stored right now) must not stop the others.
+        try {
+          const key = await reapFinishedPipelinePod(pod, now);
+          if (key) kept.add(key);
+        } catch (err) {
+          kept.add(pod.metadata?.uid ?? name);
+          logger.warn({ pod: name, err: err instanceof Error ? err.message : String(err) }, "Finished pipeline pod not reaped this sweep");
         }
+        continue;
+      }
+      if (name && (phase === "Succeeded" || phase === "Failed")) {
+        await api().deleteNamespacedPod({ name, namespace: NAMESPACE });
+        // agent pods carry an ephemeral cred secret
+        if (app === "daboss-agent" && agentId) await deleteAgentCredSecret(agentId);
+        logger.info({ pod: name, phase, app }, "Reaped finished pod");
         // A FAILED agent pod means the worker died before recording a terminal
         // state — reconcile the agent NOW, with the pod's actual death reason
         // (OOMKilled etc.), instead of waiting for the heartbeat reaper to write
@@ -940,6 +1015,8 @@ export async function reapFinishedAgentPods(): Promise<void> {
         }
       }
     }
+    // Forget pods that are gone (deleted by someone else while kept).
+    for (const key of [...settledPipelinePods.keys()]) if (!kept.has(key)) settledPipelinePods.delete(key);
   } catch (err: unknown) {
     logger.warn({ err: err instanceof Error ? err.message : String(err) }, "Pod reap failed");
   }

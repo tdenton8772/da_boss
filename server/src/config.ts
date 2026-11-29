@@ -73,6 +73,12 @@ export const config = {
     .split(",").map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => Number.isFinite(n) && n >= 0 && n <= 300),
   // Link from a commit status back to da_boss (optional).
   publicUrl: (process.env.DABOSS_PUBLIC_URL || "").replace(/\/$/, ""),
+  // A finished pipeline pod (Succeeded or Failed) is kept this long before the
+  // reaper deletes it, so its log can still be read (`kubectl logs`). Its run is
+  // recorded and its credential secret deleted at once, whatever this is. A finished
+  // pod holds no CPU or memory, but its scratch volume stays on the node until
+  // the pod is deleted. 0 = delete at first sight.
+  pipelinePodGraceSeconds: parseInt(process.env.DABOSS_PIPELINE_POD_GRACE_SECONDS || "300", 10),
   // Phase scheduler: how often to sweep repos for due `schedule:` phases.
   scheduleSweepIntervalSeconds: parseInt(process.env.DABOSS_SCHEDULE_SWEEP_INTERVAL_SECONDS || "300", 10),
   sidecarTelemetrySeconds: parseInt(process.env.SIDECAR_TELEMETRY_SECONDS || "30", 10),

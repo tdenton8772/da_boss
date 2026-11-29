@@ -1629,6 +1629,22 @@ export async function getAgentDrivenRunIds(agentIds: string[]): Promise<string[]
   return res.rows.map((r) => r.pipeline_run_id);
 }
 
+/** Close a run as aborted, but only if nothing has finished it meanwhile: a run
+ *  that recorded its own result between a sweep's read and its write keeps it.
+ *  Returns whether the run was aborted. */
+export async function abortPipelineRunIfUnfinished(id: string, log: string): Promise<boolean> {
+  const res = await getPool().query(
+    `UPDATE pipeline_runs SET status = 'aborted', log = $2, completed_at = now()
+      WHERE id = $1 AND status IN ('pending','running')`,
+    [id, log]
+  );
+  if ((res.rowCount ?? 0) === 0) return false;
+  try {
+    await getPool().query("SELECT pg_notify('daboss_pipeline_done', $1)", [id]);
+  } catch { /* pg-mem / no listener */ }
+  return true;
+}
+
 /** Non-terminal runs created before `cutoffIso` — candidates for orphan reaping.
  *  A run row is inserted BEFORE its pod exists and the pod writes its own terminal
  *  status (pipeline/runner.ts + recorder.ts), so a young pending run is normal;
