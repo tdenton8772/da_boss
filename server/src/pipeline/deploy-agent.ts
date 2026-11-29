@@ -24,6 +24,14 @@ import type { PipelinePhase } from "./config.js";
 import type { PipelineRun } from "../db/queries.js";
 import type { AgentRecord } from "../types/agent.js";
 
+/** The line the deploy agent runs: the command detached, its output in <dir>/log and
+ *  its exit status ALWAYS in <dir>/exit. The command sits in a subshell of its own,
+ *  so an `exit` (or `set -e`) in it ends that subshell and the status is still
+ *  written; without it the recorder never saw the deploy finish. */
+export function detachedDeployCommand(command: string, dir = "/work/.daboss"): string {
+  return `( ( ${command} ) > ${dir}/log 2>&1; echo $? > ${dir}/exit ) &`;
+}
+
 /** Build the deploy-manager prompt: run the command DETACHED, writing to the
  *  recorder's files (/work/.daboss/{log,exit}) so the run is tracked by exit code;
  *  tail the log so the run streams live; interpret the outcome; roll back on
@@ -39,7 +47,7 @@ function deployPrompt(command: string, ref: string): string {
     "",
     "1. Run it DETACHED, writing to the recorder's files so da_boss captures the real exit code. Run EXACTLY this (do not run the command any other way):",
     "     mkdir -p /work/.daboss",
-    `     ( ${command} > /work/.daboss/log 2>&1; echo $? > /work/.daboss/exit ) &`,
+    `     ${detachedDeployCommand(command)}`,
     "   da_boss watches /work/.daboss/exit and records the run's pass/fail from that exit code — you do NOT report the result to da_boss yourself.",
     "2. Poll the log in SHORT, separate steps so each surfaces to the UI. Loop until /work/.daboss/exit exists:",
     "     sleep 20; tail -n 60 /work/.daboss/log; [ -f /work/.daboss/exit ] && echo \"EXIT=$(cat /work/.daboss/exit)\" || echo \"[running]\"",

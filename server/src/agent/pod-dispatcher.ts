@@ -579,6 +579,20 @@ const WAIT_SERVICES_SCRIPT =
  *  GitHub serves any reachable commit). Fails the clone step if it can't. */
 export const PIN_SHA_SH = `git -C /work fetch -q --depth 1 origin "$PIPELINE_SHA" && git -C /work checkout -q --detach FETCH_HEAD`;
 
+/** The task container's command in a split pod: run the phase command, keep its
+ *  output in <dir>/log and ALWAYS write its exit status to <dir>/exit (the
+ *  recorder's signal that the phase is over).
+ *
+ *  The command runs in its own `sh -c`, handed over as an argument rather than
+ *  spliced into the wrapper's text. Whatever it does to its shell (`exit 3`,
+ *  `set -e`, `exec`, a syntax error, a trailing comment, a here-document) ends
+ *  that shell only; the wrapper still records the status. Spliced in, an `exit`
+ *  left the wrapper before the exit file was written and the recorder waited for
+ *  the whole timeout. */
+export function phaseWrapperCommand(command: string, dir = "/work/.daboss"): string[] {
+  return ["sh", "-c", `mkdir -p "${dir}"; sh -c "$1" > "${dir}/log" 2>&1; echo $? > "${dir}/exit"`, "daboss-phase", command];
+}
+
 export async function launchPipelineRunner(opts: {
   runId: string;
   repoUrl?: string | null;
@@ -630,7 +644,6 @@ export async function launchPipelineRunner(opts: {
     // Split-container: the phase runs in its OWN toolchain image (no da_boss/node).
     // da_boss init clones; the toolchain runs the wrapped command; a da_boss
     // recorder shares /work and records the exit/log/artifact.
-    const wrapped = `mkdir -p /work/.daboss; { ${opts.command} ; } > /work/.daboss/log 2>&1; echo $? > /work/.daboss/exit`;
     const services = opts.services || [];
     // Backing services (e.g. a test Postgres) run as NATIVE sidecars — initContainers
     // with restartPolicy: Always start before the task and keep running, and k8s
@@ -685,7 +698,7 @@ export async function launchPipelineRunner(opts: {
             // pinned public tags are also cached rather than re-pulled.
             imagePullPolicy: "IfNotPresent",
             workingDir: "/work",
-            command: ["sh", "-c", wrapped],
+            command: phaseWrapperCommand(opts.command),
             env: [
               { name: "DABOSS_ARTIFACT", value: "/work/.daboss/artifact" },
               ...seedEnv,

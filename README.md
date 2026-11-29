@@ -140,6 +140,8 @@ Other phase fields: `build` (kaniko-build the image from the repo), `size` (`s`|
 
 The runner contract is deliberately dumb: env in, **exit code = verdict**, stdout streamed to the UI, and a file at `$DABOSS_ARTIFACT` becomes the human-review artifact. A live-validated builder for this file is in the UI (Settings → Pipeline).
 
+**`command` is a shell script, run by its own `sh -c` in the repo's checkout.** It can be one line or several (a YAML block), and the status it ends with is the verdict: the last command's status, or whatever it passes to `exit`. `exit`, `set -e` and `exec` behave as in any script, for example `command: npm ci && npm test || exit 1`. However the script ends (an `exit`, a step that fails under `set -e`, a syntax error), da_boss records that status and the run finishes; nothing after an `exit` runs. A phase with an `image` gets `sh` from that image, so the image must have one.
+
 ## The change lifecycle
 
 ```

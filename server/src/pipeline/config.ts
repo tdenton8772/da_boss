@@ -7,6 +7,9 @@
  *  - inputs:  `requires` (named vault secrets) + `params` are injected as ENV.
  *  - outputs: exit code = verdict; stdout streamed; $DABOSS_ARTIFACT file (or
  *             stdout) = the human-review artifact (a plan, a diff, --check output).
+ *  - `command` is a shell script run by its own `sh -c`: the status it ends with
+ *    (its last command's, or an `exit N`) is the verdict, and is recorded however
+ *    the script ends (see phaseWrapperCommand in agent/pod-dispatcher.ts).
  */
 import { parse as parseYaml } from "yaml";
 

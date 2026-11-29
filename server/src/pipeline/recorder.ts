@@ -4,7 +4,9 @@
  * node or da_boss; this container (da_boss image) shares /work and records the
  * result to Postgres once the toolchain container finishes.
  *
- * Contract with the toolchain container (a plain shell wrapper, no da_boss dep):
+ * Contract with the toolchain container (a plain shell wrapper, no da_boss dep;
+ * phaseWrapperCommand in agent/pod-dispatcher.ts, which writes the exit file
+ * however the command ends, an `exit` in it included):
  *   /work/.daboss/exit      — the command's exit code (written last → our signal)
  *   /work/.daboss/log       — combined stdout/stderr
  *   /work/.daboss/artifact  — $DABOSS_ARTIFACT (the human-review artifact)
