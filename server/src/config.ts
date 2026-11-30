@@ -56,13 +56,32 @@ export const config = {
   // At most this many of one head's test phases run at once; the rest queue and
   // start as slots free (bounds the node pool a merge can scale up). 0 = all at once.
   mainWatchMaxParallel: parseInt(process.env.DABOSS_MAIN_WATCH_MAX_PARALLEL || "0", 10),
+  // A launch the namespace quota refuses ("exceeded quota") leaves its phase queued
+  // and is tried again each sweep. After this many minutes of refusals with no
+  // launch in between, the refusal is recorded as the phase's error, so a phase
+  // that can never fit doesn't keep its head "testing" for good. 0 = at once.
+  mainWatchQuotaWaitMinutes: parseInt(process.env.DABOSS_MAIN_WATCH_QUOTA_WAIT_MINUTES || "30", 10),
   // Comma-separated repo URLs: watch exactly these (plus nothing else). Empty =
   // every repo an agent has worked in or a pipeline has run on.
   mainWatchRepos: (process.env.DABOSS_MAIN_WATCH_REPOS || "").split(",").map((s) => s.trim()).filter(Boolean),
   // Post each test phase's result on the commit as a GitHub status ("daboss/<phase>").
   commitStatus: ["1", "on", "true"].includes((process.env.DABOSS_COMMIT_STATUS || "").toLowerCase()),
+  // Seconds to wait before each further try of a status post the host didn't take
+  // (5xx, network error); empty = one try. A final status still not posted after
+  // these is posted again on later sweeps (the head reads "concluding" meanwhile).
+  commitStatusRetrySeconds: (process.env.DABOSS_COMMIT_STATUS_RETRY_SECONDS ?? "3,10,30")
+    .split(",").map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => Number.isFinite(n) && n >= 0 && n <= 300),
   // Link from a commit status back to da_boss (optional).
   publicUrl: (process.env.DABOSS_PUBLIC_URL || "").replace(/\/$/, ""),
+  // How long a pipeline phase that runs in its own image may take before its run
+  // is failed as timed out, unless the phase sets `timeout_minutes` in the pipeline file.
+  pipelineTimeoutMinutes: parseInt(process.env.PIPELINE_TIMEOUT_MINUTES || "60", 10) || 60,
+  // A finished pipeline pod (Succeeded or Failed) is kept this long before the
+  // reaper deletes it, so its log can still be read (`kubectl logs`). Its run is
+  // recorded and its credential secret deleted at once, whatever this is. A finished
+  // pod holds no CPU or memory, but its scratch volume stays on the node until
+  // the pod is deleted. 0 = delete at first sight.
+  pipelinePodGraceSeconds: parseInt(process.env.DABOSS_PIPELINE_POD_GRACE_SECONDS || "300", 10),
   // Phase scheduler: how often to sweep repos for due `schedule:` phases.
   scheduleSweepIntervalSeconds: parseInt(process.env.DABOSS_SCHEDULE_SWEEP_INTERVAL_SECONDS || "300", 10),
   sidecarTelemetrySeconds: parseInt(process.env.SIDECAR_TELEMETRY_SECONDS || "30", 10),

@@ -7,6 +7,9 @@
  *  - inputs:  `requires` (named vault secrets) + `params` are injected as ENV.
  *  - outputs: exit code = verdict; stdout streamed; $DABOSS_ARTIFACT file (or
  *             stdout) = the human-review artifact (a plan, a diff, --check output).
+ *  - `command` is a shell script run by its own `sh -c`: the status it ends with
+ *    (its last command's, or an `exit N`) is the verdict, and is recorded however
+ *    the script ends (see phaseWrapperCommand in agent/pod-dispatcher.ts).
  */
 import { parse as parseYaml } from "yaml";
 
@@ -45,6 +48,10 @@ export interface PipelinePhase {
   // phase that runs work in parallel request the CPU it uses, so the scheduler
   // (and a node autoscaler) places it honestly. Absent: the default task size.
   size?: "s" | "m" | "l" | "xl";
+  // Minutes the phase may run before its run is failed as timed out. Absent: the
+  // global limit (PIPELINE_TIMEOUT_MINUTES, 60). Applies to a phase that runs in its
+  // own `image` (the recorder enforces it); see pipelineWarnings.
+  timeout_minutes?: number;
   // k8s ServiceAccount the phase's pod runs as — the identity seam. A deploy phase
   // names a Workload-Identity-bound KSA so it can auth to GCP; default phases use
   // the namespace default. da_boss never bakes in an identity — the repo config does.
@@ -105,6 +112,9 @@ export interface Pipeline {
 }
 
 export const PIPELINE_PATH = ".daboss/pipeline.yaml";
+
+/** The longest `timeout_minutes` a phase may ask for (a day). */
+export const MAX_PHASE_TIMEOUT_MINUTES = 24 * 60;
 
 /** A phase is a PR-gating test phase if it's named `test` or `test-<suite>`
  *  (e.g. test-elixir, test-web). All of a repo's test phases must pass to gate a
@@ -208,6 +218,13 @@ export function parsePipeline(yamlText: string): Pipeline {
         }
         return p.size as "s" | "m" | "l" | "xl";
       })(),
+      timeout_minutes: p.timeout_minutes === undefined ? undefined : (() => {
+        const t = p.timeout_minutes;
+        if (typeof t !== "number" || !Number.isInteger(t) || t < 1 || t > MAX_PHASE_TIMEOUT_MINUTES) {
+          throw new Error(`phase '${name}'.timeout_minutes must be a whole number of minutes from 1 to ${MAX_PHASE_TIMEOUT_MINUTES}`);
+        }
+        return t;
+      })(),
       agent: (() => {
         if (p.agent !== undefined && typeof p.agent !== "boolean") {
           throw new Error(`phase '${name}'.agent must be true or false`);
@@ -310,6 +327,9 @@ export function pipelineWarnings(p: Pipeline): string[] {
     }
     if (ph.agent && ph.image) {
       out.push(`'${name}' runs as an agent, so its image (${ph.image}) is ignored: the deploy agent uses da_boss's deploy-agent image.`);
+    }
+    if (ph.timeout_minutes !== undefined && (ph.agent || !ph.image)) {
+      out.push(`'${name}' sets timeout_minutes, which only applies to a phase that runs as a plain pod in its own image: ${ph.agent ? "this one runs as an agent" : "add an image"}, or the limit has no effect.`);
     }
   }
   return out;

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { parseRepo, ensurePullRequest, updateBranch, getPullRequest } from "../src/forge/github.js";
+import { parseRepo, ensurePullRequest, updateBranch, getPullRequest, setCommitStatus, isRetryableStatus } from "../src/forge/github.js";
 
 describe("forge/github", () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -98,5 +98,52 @@ describe("forge/github", () => {
   it("updateBranch: 422 already up to date → ok (no-op, not a conflict)", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(res(422, { message: "This branch has no new commits with the base branch." })));
     expect(await updateBranch("https://github.com/o/r", 3, "t")).toMatchObject({ ok: true, conflict: false });
+  });
+
+  // A status post the host fails (5xx) or never answers is tried again; one it refuses is not.
+  const status = { state: "success" as const, context: "daboss/test" };
+  const post = (fetchMock: ReturnType<typeof vi.fn>, retryDelaysMs = [0, 0]) => {
+    vi.stubGlobal("fetch", fetchMock);
+    return setCommitStatus("https://github.com/o/r", "abc123", "t", status, { retryDelaysMs });
+  };
+
+  it("setCommitStatus: tries again after a 5xx and after a network error, and returns the answer it finally got", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(res(502, {}))
+      .mockRejectedValueOnce(new Error("socket hang up"))
+      .mockResolvedValueOnce(res(201, {}));
+    expect(await post(fetchMock)).toBe(201);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    // Each try is the same post (the host keeps the newest status per context).
+    expect(fetchMock.mock.calls.map((c) => JSON.parse(c[1].body))).toEqual([status, status, status]);
+  });
+
+  it("setCommitStatus: gives up after its tries and reports the last failure (0 = no answer)", async () => {
+    const down = vi.fn().mockResolvedValue(res(503, {}));
+    expect(await post(down)).toBe(503);
+    expect(down).toHaveBeenCalledTimes(3);
+    const unreachable = vi.fn().mockRejectedValue(new Error("getaddrinfo ENOTFOUND"));
+    expect(await post(unreachable, [0])).toBe(0);
+    expect(unreachable).toHaveBeenCalledTimes(2);
+  });
+
+  it("setCommitStatus: a refusal (4xx) is not retried", async () => {
+    for (const code of [401, 403, 404, 422]) {
+      const fetchMock = vi.fn().mockResolvedValue(res(code, {}));
+      expect(await post(fetchMock)).toBe(code);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("setCommitStatus: waits out the backoff between tries", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(res(500, {})).mockResolvedValueOnce(res(201, {}));
+    const started = Date.now();
+    expect(await post(fetchMock, [60])).toBe(201);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(50);
+  });
+
+  it("isRetryableStatus: no answer and 5xx only", () => {
+    expect([0, 500, 502, 503, 504].every(isRetryableStatus)).toBe(true);
+    expect([200, 201, 301, 401, 403, 404, 422, 429].some(isRetryableStatus)).toBe(false);
   });
 });

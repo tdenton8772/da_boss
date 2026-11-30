@@ -1227,6 +1227,14 @@ export async function updatePipelineRun(
   }
 }
 
+/** Remove a run row whose launch never happened (it is still `pending`: no pod ever
+ *  reported in). For a launch that was put off, not failed, so it leaves no record
+ *  that reads as a result. Returns whether a row was removed. */
+export async function deleteUnlaunchedPipelineRun(id: string): Promise<boolean> {
+  const res = await getPool().query("DELETE FROM pipeline_runs WHERE id = $1 AND status = 'pending'", [id]);
+  return (res.rowCount ?? 0) > 0;
+}
+
 /** The newest PASSED run's artifact for a repo phase — the seed a phase with
  *  `artifact_from` consumes. Matches both URL forms of the repo (.git / bare). */
 export async function getLatestPassedArtifact(
@@ -1619,6 +1627,22 @@ export async function getAgentDrivenRunIds(agentIds: string[]): Promise<string[]
     agentIds
   );
   return res.rows.map((r) => r.pipeline_run_id);
+}
+
+/** Close a run as aborted, but only if nothing has finished it meanwhile: a run
+ *  that recorded its own result between a sweep's read and its write keeps it.
+ *  Returns whether the run was aborted. */
+export async function abortPipelineRunIfUnfinished(id: string, log: string): Promise<boolean> {
+  const res = await getPool().query(
+    `UPDATE pipeline_runs SET status = 'aborted', log = $2, completed_at = now()
+      WHERE id = $1 AND status IN ('pending','running')`,
+    [id, log]
+  );
+  if ((res.rowCount ?? 0) === 0) return false;
+  try {
+    await getPool().query("SELECT pg_notify('daboss_pipeline_done', $1)", [id]);
+  } catch { /* pg-mem / no listener */ }
+  return true;
 }
 
 /** Non-terminal runs created before `cutoffIso` — candidates for orphan reaping.
