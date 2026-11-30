@@ -1095,14 +1095,16 @@ export async function deleteUserGitCredential(userId: string): Promise<void> {
 export async function upsertUserSecret(
   userId: string,
   name: string,
-  blob: { ciphertext: string; nonce: string; keyRef: string }
+  blob: { ciphertext: string; nonce: string; keyRef: string },
+  source = "value"
 ): Promise<void> {
   await getPool().query(
-    `INSERT INTO user_secrets (user_id, name, ciphertext, nonce, key_ref)
-     VALUES ($1,$2,$3,$4,$5)
+    `INSERT INTO user_secrets (user_id, name, ciphertext, nonce, key_ref, source, created_at)
+     VALUES ($1,$2,$3,$4,$5,$6,now())
      ON CONFLICT (user_id, name) DO UPDATE SET
-       ciphertext = EXCLUDED.ciphertext, nonce = EXCLUDED.nonce, key_ref = EXCLUDED.key_ref, updated_at = now()`,
-    [userId, name, blob.ciphertext, blob.nonce, blob.keyRef]
+       ciphertext = EXCLUDED.ciphertext, nonce = EXCLUDED.nonce, key_ref = EXCLUDED.key_ref,
+       source = EXCLUDED.source, updated_at = now()`,
+    [userId, name, blob.ciphertext, blob.nonce, blob.keyRef, source]
   );
 }
 
@@ -1122,8 +1124,20 @@ export async function listUserSecretNames(userId: string): Promise<string[]> {
   return res.rows.map((r) => r.name);
 }
 
-export async function deleteUserSecret(userId: string, name: string): Promise<void> {
-  await getPool().query("DELETE FROM user_secrets WHERE user_id = $1 AND name = $2", [userId, name]);
+/** A user's vault secrets without their values: name, when first set (null for a
+ *  secret older than that column), when last set, and where the value came from. */
+export async function listUserSecrets(userId: string): Promise<Array<{ name: string; created_at: Date | null; updated_at: Date; source: string | null }>> {
+  const res = await getPool().query<{ name: string; created_at: Date | null; updated_at: Date; source: string | null }>(
+    "SELECT name, created_at, updated_at, source FROM user_secrets WHERE user_id = $1 ORDER BY name",
+    [userId]
+  );
+  return res.rows;
+}
+
+/** Returns whether a secret was deleted. */
+export async function deleteUserSecret(userId: string, name: string): Promise<boolean> {
+  const res = await getPool().query("DELETE FROM user_secrets WHERE user_id = $1 AND name = $2", [userId, name]);
+  return (res.rowCount ?? 0) > 0;
 }
 
 // ── Pipeline runs ──────────────────────────────────────────
