@@ -459,6 +459,37 @@ describe("a launch the namespace quota refuses", () => {
     expect((await getState()).status).toBe("red");
   });
 
+  it("a phase whose image can't be built is its error at once, not queued again with the refused ones", async () => {
+    h.phases = ["test-api", "test-web", "test-docs"];
+    h.imageErrors = { "test-docs": "image tools:1 could not be built: no such Dockerfile" };
+    let full = true;
+    h.refuse = () => (full ? quotaFull() : null);
+
+    // The first launch (index 0) is refused; test-docs, later in the batch, has no image.
+    await sweep();
+    expect(h.attempts).toEqual(["test-api"]);
+    let st = await getState();
+    expect(st.queued).toEqual(["test-api", "test-web"]);
+    expect(st.imagesReady).toBe(true);
+    expect(st.launching).toBeUndefined();
+    let runs = await runsOf();
+    expect(runs.map((r) => [r.phase, r.status])).toEqual([["test-docs", "error"]]);
+    expect(runs[0].log).toContain("could not be built: no such Dockerfile");
+
+    // Room again: only the phases with images start; test-docs is never launched without one.
+    full = false;
+    await sweep();
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api", "test-web"]);
+    st = await getState();
+    expect(st.queued).toEqual([]);
+    await finish("test-api", "passed");
+    await finish("test-web", "passed");
+    await sweep();
+    expect((await getState()).status).toBe("red");
+    runs = await runsOf();
+    expect(runs.map((r) => [r.phase, r.status]).sort()).toEqual([["test-api", "passed"], ["test-docs", "error"], ["test-web", "passed"]]);
+  });
+
   it("with no wait configured, a refusal is an error at once (the old behaviour)", async () => {
     config.mainWatchQuotaWaitMinutes = 0;
     h.phases = ["test"];

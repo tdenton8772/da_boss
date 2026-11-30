@@ -237,17 +237,25 @@ async function startPhases(repoUrl: string, userId: string, token: string, st: W
     if (st.launching.length === 0) delete st.launching;
     await saveState(repoUrl, st);
   };
-  for (let i = 0; i < batch.length; i++) {
-    const { phase, runId } = batch[i];
+  // A phase of this batch whose image can't be built is its error now, before any
+  // launch: a quota refusal below puts the rest of the batch back on the queue, and
+  // with imagesReady saved a later launch would skip the image check and start a pod
+  // whose image doesn't exist (failing only at the timeout, as "timed out").
+  for (const { phase, runId } of batch.filter((b) => imageErrors[b.phase])) {
+    await failRun(runId, phase, imageErrors[phase]);
+    await settle([runId]);
+  }
+  const launchable = batch.filter((b) => !imageErrors[b.phase]);
+  for (let i = 0; i < launchable.length; i++) {
+    const { phase, runId } = launchable[i];
     try {
-      if (imageErrors[phase]) throw new Error(imageErrors[phase]);
       const r = await resolvePhase(userId, repoUrl, sha, phase);
       await launchResolved(runId, repoUrl, "main", r, sha, { imagesReady: st.imagesReady === true });
       delete st.quotaSince;
       await postStatus(repoUrl, sha, token, phase, "pending", "running", runId, false);
     } catch (err) {
       if (isQuotaRefusal(err) && Date.now() - (st.quotaSince ?? Date.now()) < quotaWaitMs) {
-        const waiting = batch.slice(i);
+        const waiting = launchable.slice(i);
         const firstRefusal = st.quotaSince === undefined;
         st.quotaSince ??= Date.now();
         for (const w of waiting) await queries.deleteUnlaunchedPipelineRun(w.runId);
@@ -295,7 +303,8 @@ async function recoverInterruptedLaunches(repoUrl: string, st: WatchState): Prom
   return next;
 }
 
-/** Repos with a sweep in progress, and when each started. */
+/** Repos with a sweep in progress, and when each started. In-process only: this
+ *  (and recoverInterruptedLaunches) assumes ONE boss replica runs main-watch. */
 const sweeping = new Map<string, number>();
 /** A sweep this old is worth a warning each time a tick skips it (a build can take a while; this long is unusual). */
 const SLOW_SWEEP_WARN_MS = 60 * 60 * 1000;
