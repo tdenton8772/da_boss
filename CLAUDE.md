@@ -86,12 +86,13 @@ MCP clients ──POST /mcp──▶                 │                       �
 | `supervisor/credential.ts` | Headless Claude calls borrow a designated admin's vault credential; degrades to rules-only |
 | `forge/github.ts` / `sync-branch.ts` / `adopt.ts` | GitHub REST (PRs, branches, merges, comments, diffs); merge base→head else hand conflict to the agent; resolve a branch/PR#/PR URL to adopt (shared by UI + MCP) |
 | `api/router.ts` | Main REST router (~1650 lines) — agents, reviews, merge (land gate), deploys, pipeline, files, admin, budget |
-| `api/mcp.ts` | MCP Streamable-HTTP server at `POST /mcp` — 29 tools (create/control agents — `create_agent` can `adopt` an existing branch/PR; `adopt_change` hands a finished branch to gates + review with no agent run — `list_models`, dev envs: `start_dev_env`/`get_dev_env`/`sync_dev_env`/`stop_dev_env`/`handback_change`, uploads: `list_agent_files`/`read_agent_file`, reviews, deploys, checks) |
+| `api/mcp.ts` | MCP Streamable-HTTP server at `POST /mcp` — 33 tools (create/control agents — `create_agent` can `adopt` an existing branch/PR; `adopt_change` hands a finished branch to gates + review with no agent run — `list_models`, dev envs: `start_dev_env`/`get_dev_env`/`sync_dev_env`/`stop_dev_env`/`handback_change`, uploads: `list_agent_files`/`read_agent_file`, reviews, deploys, checks, secrets vault: `list_secrets`/`check_pipeline_secrets`/`set_secret`/`delete_secret` — names only, never values; own scopes `secrets:read`/`secrets:write`; `from_k8s_secret` imports a key of a Secret labelled `daboss.io/secret-import=allow`) |
 | `api/auth.ts` / `tokens.ts` | Local (scrypt, first user = admin) + provider-neutral OIDC; `dbt_` API tokens, scoped, default-deny |
 | `api/live-relay.ts` / `websocket.ts` | PG LISTEN → in-process bus → WS broadcast |
 | `api/agent-status.ts` | Canonical rolled-up `status` (testing/reviewing/ready/landing/merged/deploying/deployed/…) — server-computed wins in UI |
 | `api/discovery.ts` / `usage.ts` | Import host `~/.claude` sessions; Claude account usage widget |
-| `db/` | pg pool; **37 migrations** (`migrations.ts`); ALL SQL in `queries.ts` (async, `$N` params, no raw SQL elsewhere) |
+| `db/` | pg pool; **38 migrations** (`migrations.ts`); ALL SQL in `queries.ts` (async, `$N` params, no raw SQL elsewhere) |
+| `secrets/vault.ts` | Vault write path + `requires:` check shared by REST and MCP: set/delete audited (name + source, never the value) |
 | `crypto/cipher.ts` | `SecretCipher` seam — `local` AES-256-GCM today; KMS/Vault are config seams, no provider hardcoding |
 | `tokens/budget.ts` | Daily/monthly budgets, priority-tier pause |
 | `testing/` | Live-agent scenarios, scripted land-conflict fixture, hidden `usr_test_harness` user |
@@ -103,7 +104,7 @@ Pages: `Dashboard` (agent grid, search/filter/sort, budget, usage), `AgentDetail
 
 Notable components: `PermissionDialog` (per-tool approval incl. AskUserQuestion + ExitPlanMode plan review), `AgentActivity` (linked runs + child agents with inline logs), `PipelineBuilder` (authors `.daboss/pipeline.yaml`, live-validated against the server parser), `CreateAgentForm` (templates, PR/branch adoption, model + effort pickers fed by `GET /api/models`), `ModelDefaultsPanel` (admin: per-role model + effort, catalog refresh). `agentStatus.ts` derives one status everywhere; server-computed `status` wins.
 
-### Database (Postgres, 37 migrations, 24 tables)
+### Database (Postgres, 38 migrations, 24 tables)
 
 `agents`, `agent_events`, `agent_commands`, `agent_files`, `token_usage`, `permission_requests`, `budget_config`, `supervisor_runs`, `audit_log`, `fleet_nodes`, `users`, `user_credentials`, `user_git_credentials`, `user_secrets`, `offboarded_identities`, `app_settings`, `dev_envs`, `leases`, `intents`, `dev_delta_materialization`, `pipeline_runs`, `reviews`, `api_tokens`, `schema_version`.
 
