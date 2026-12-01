@@ -134,9 +134,22 @@ phases:
 
 It defaults to `true` for the phase named `deploy` (fail closed: deploys are tracked unless you write `agent: false`) and to `false` for every other phase. If da_boss has no deploy-agent image, a defaulted `deploy` runs as a plain pod; an explicit `agent: true` refuses instead. The pipeline builder shows each phase's value and warns about an untracked deploy.
 
-Other phase fields: `build` (kaniko-build the image from the repo), `size` (`s`|`m`|`l`|`xl`: the task container's CPU/memory from the size presets, for a phase that runs work in parallel), `timeout_minutes` (how long the phase may run before its run is failed as timed out; default: the global `PIPELINE_TIMEOUT_MINUTES`, 60; applies to a phase that runs as a plain pod in its own `image`), `params`, `adapter`, `lease` (phase concurrency, e.g. terraform state), `schedule: nightly`, `artifact_from` (inject another phase's latest passed artifact at `$DABOSS_SEED`), `expose_to_agents` (deliver that artifact into every agent pod for the repo).
+Other phase fields: `on_push` / `needs` (run on every push to main; see Deploy approval below), `build` (kaniko-build the image from the repo), `size` (`s`|`m`|`l`|`xl`: the task container's CPU/memory from the size presets, for a phase that runs work in parallel), `timeout_minutes` (how long the phase may run before its run is failed as timed out; default: the global `PIPELINE_TIMEOUT_MINUTES`, 60; applies to a phase that runs as a plain pod in its own `image`), `params`, `adapter`, `lease` (phase concurrency, e.g. terraform state), `schedule: nightly`, `artifact_from` (inject another phase's latest passed artifact at `$DABOSS_SEED`), `expose_to_agents` (deliver that artifact into every agent pod for the repo).
 
 **Privileges come from `main`'s pipeline file, never a branch's.** The file lives in the repo, so on any other ref it says whatever that branch (or the agent that wrote it) says. A branch run uses the branch's `command`, `image`, `build`, `params`, `size`, `services` and `lease`. Its `requires` (secrets), `service_account`, `only_ref`, `gate`, `agent`, `adapter`, `artifact_from` and `expose_to_agents` are taken from the same-named phase on `main`. A phase that `main` doesn't declare gets none of them. A branch may only add restrictions (a stricter `only_ref`, or `gate: human`). Secrets aren't handed to branch runs at all unless `main`'s phase sets `branch_secrets: true`, or a person explicitly deploys that branch (e.g. to staging). Even then they're `main`'s secrets, not the branch's list.
+
+**Deploy approval is set in da_boss, per repo, by an admin: never in the repo.** A `gate:` in the pipeline file can be removed by anyone who can push to `main`, so the file may only ask for *more* approval than the repo's setting, never less. Settings → Deploy approval:
+
+| Repo's deploy approval | What runs without a person |
+| --- | --- |
+| `required` (the default, for every repo not listed, new ones included) | only its test phases (`test`, `test-*`). Every other phase waits for a person's approval, whatever its `gate:` says, including a `schedule:` phase. An `after:` phase runs only after a run a person approved. `on_push` phases don't run. An API token can't start a deploy (MCP `deploy_branch`) |
+| `not_required` | what the phases' own `gate:` allows, as before. `on_push` phases run when `main` moves. A token can start a deploy if its deploy repos include the repo |
+
+Changes are admin-only and audited (`repo_policy.set` / `repo_policy.clear`). Approving a run is always a signed-in person's click; an API token never approves. What it can't see: da_boss can't tell from a command what it does, so a phase named `test-*` runs without a person at either setting, whatever its command.
+
+**`on_push: true`: a phase that runs on every push to `main`, with no person** (a website's deploy, say). Only on a repo at `not_required`. main-watch starts it at the pushed commit, with the tests; `needs: [test, test-web]` makes it wait until those test phases pass on that same commit (a failure means it doesn't run). One run of it at a time per repo; if `main` has moved on before it starts, that head's run is skipped. Its result is a `daboss/<phase>` commit status like the tests'. It can't be a test phase, or set `gate: human` or `after:`. It runs as a plain pod (no deploy agent). Only `main`'s file can set it.
+
+**API tokens can be limited to deploy repos.** A token minted with a list of deploy repos can start deploys only on those (an empty list: none), and can still open changes and request reviews anywhere. A token minted without a list isn't limited (tokens minted before the list existed keep working as they did).
 
 The runner contract is deliberately dumb: env in, **exit code = verdict**, stdout streamed to the UI, and a file at `$DABOSS_ARTIFACT` becomes the human-review artifact. A live-validated builder for this file is in the UI (Settings → Pipeline).
 
@@ -158,7 +171,7 @@ The Reviews page is the shared queue across all developers: deploys awaiting app
 
 `POST /mcp` (Streamable HTTP) exposes da_boss to other agents — an agent in one Claude session can spawn, steer, review, and deploy through it:
 
-`create_agent`, `get_agent`, `list_agents`, `start_agent`, `pause_agent`, `resume_agent`, `kill_agent`, `send_input`, `get_agent_events`, `resize_agent`, `list_reviewable_changes`, `request_review`, `get_verdict`, `run_checks`, `sync_main`, `deploy_branch`, `list_deploys`, `get_deploy_verdict`, `list_pending_permissions`, `resolve_permission`
+`create_agent`, `get_agent`, `list_agents`, `start_agent`, `pause_agent`, `resume_agent`, `kill_agent`, `send_input`, `get_agent_events`, `resize_agent`, `list_reviewable_changes`, `request_review`, `get_verdict`, `run_checks`, `sync_main`, `deploy_branch`, `get_deploy_policy`, `list_deploys`, `get_deploy_verdict`, `list_pending_permissions`, `resolve_permission`
 
 Mint a scoped API token (`dbt_…`) in Settings; tokens are default-deny with scopes like `mcp`, `agent:create`, `review:create`, `review:read`.
 

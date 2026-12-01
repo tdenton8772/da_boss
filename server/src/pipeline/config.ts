@@ -93,6 +93,14 @@ export interface PipelinePhase {
   // gets is readable by whoever (or whatever agent) wrote the branch. Only honoured
   // when TRUSTED_REF's pipeline declares it (see applyTrustedPolicy).
   branch_secrets?: boolean;
+  // Run this phase on every push to TRUSTED_REF, at the pushed commit, with no person: main-watch
+  // starts it with the repo's tests. Only where da_boss's own setting for the repo allows it
+  // (deploy approval 'not_required', set by an admin; see pipeline/approval.ts): a repo's file can't
+  // grant itself that. One run of it at a time per repo; a head main has moved past before it
+  // starts is skipped. Only TRUSTED_REF's file can set it (applyTrustedPolicy).
+  on_push?: boolean;
+  // With on_push: start only once these test phases passed on the same commit (none listed: at once).
+  needs?: string[];
 }
 
 /** Repo-declared agent policy — the repo's side of the permission contract. */
@@ -248,11 +256,33 @@ export function parsePipeline(yamlText: string): Pipeline {
         if (typeof p.after !== "string" || !p.after.trim()) throw new Error(`phase '${name}'.after must be a phase name`);
         return p.after;
       })(),
+      on_push: (() => {
+        if (p.on_push !== undefined && typeof p.on_push !== "boolean") throw new Error(`phase '${name}'.on_push must be true or false`);
+        return p.on_push === true;
+      })(),
+      needs: asStringArray(p.needs, `phase '${name}'.needs`),
     };
   }
   for (const [name, ph] of Object.entries(phases)) {
     if (ph.after && (!phases[ph.after] || ph.after === name)) {
       throw new Error(`phase '${name}'.after names unknown phase '${ph.after}'`);
+    }
+    if (ph.on_push && isTestPhase(name)) {
+      throw new Error(`phase '${name}'.on_push: test phases already run on every push to ${TRUSTED_REF}`);
+    }
+    if (ph.on_push && ph.gate === "human") {
+      throw new Error(`phase '${name}' sets both on_push and gate: human: a phase that waits for a person can't start on a push`);
+    }
+    if (ph.on_push && ph.after) {
+      throw new Error(`phase '${name}' sets both on_push and after: choose one trigger`);
+    }
+    if (ph.needs && !ph.on_push) {
+      throw new Error(`phase '${name}'.needs only applies with on_push: true`);
+    }
+    for (const need of ph.needs ?? []) {
+      if (!phases[need] || !isTestPhase(need)) {
+        throw new Error(`phase '${name}'.needs names '${need}', which is not a test phase of this pipeline (test or test-*)`);
+      }
     }
     if (ph.artifact_from && !phases[ph.artifact_from]) {
       throw new Error(`phase '${name}'.artifact_from names unknown phase '${ph.artifact_from}'`);
@@ -311,6 +341,8 @@ export function applyTrustedPolicy(
     expose_to_agents: trusted?.expose_to_agents ?? false,
     branch_secrets: trusted?.branch_secrets ?? false,
     after: trusted?.after,
+    on_push: trusted?.on_push ?? false,
+    needs: trusted?.needs,
   };
 }
 
@@ -327,6 +359,12 @@ export function pipelineWarnings(p: Pipeline): string[] {
     }
     if (ph.agent && ph.image) {
       out.push(`'${name}' runs as an agent, so its image (${ph.image}) is ignored: the deploy agent uses da_boss's deploy-agent image.`);
+    }
+    if (ph.on_push && ph.agent) {
+      out.push(`'${name}' runs on push as a plain pod: on_push doesn't dispatch a deploy agent (no live narration or rollback), and merged changes are NOT marked Deployed. Add agent: false to say so.`);
+    }
+    if (ph.on_push) {
+      out.push(`'${name}' runs on push only on a repo whose deploy approval an admin has set to 'not_required' in da_boss; elsewhere main-watch doesn't start it.`);
     }
     if (ph.timeout_minutes !== undefined && (ph.agent || !ph.image)) {
       out.push(`'${name}' sets timeout_minutes, which only applies to a phase that runs as a plain pod in its own image: ${ph.agent ? "this one runs as an agent" : "add an image"}, or the limit has no effect.`);

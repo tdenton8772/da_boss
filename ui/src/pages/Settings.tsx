@@ -12,6 +12,7 @@ import { SupervisorCredentialPanel } from "../components/SupervisorCredentialPan
 import { DefaultRepoPanel } from "../components/DefaultRepoPanel";
 import { ScenarioPanel } from "../components/ScenarioPanel";
 import { TokensPanel } from "../components/TokensPanel";
+import { DeployApprovalPanel } from "../components/DeployApprovalPanel";
 import { PipelinePanel } from "../components/PipelinePanel";
 import { PipelineBuilder } from "../components/PipelineBuilder";
 import {
@@ -191,6 +192,9 @@ export function Settings() {
         <AdminUsersPanel />
         <DefaultRepoPanel />
       </div>
+
+      {/* Deploy approval per repo: admins change it, everyone sees it */}
+      <DeployApprovalPanel />
 
       {/* Admin: model + effort per role, from the discovered catalog */}
       <ModelDefaultsPanel />

@@ -18,7 +18,7 @@ import { nanoid } from "nanoid";
 import { config } from "../config.js";
 import { resolveRole } from "../models.js";
 import * as queries from "../db/queries.js";
-import { resolvePhase, launchResolved } from "./service.js";
+import { resolvePhase, launchResolved, heldMessage } from "./service.js";
 import type { AgentManager } from "../agent/manager.js";
 import type { PipelinePhase } from "./config.js";
 import type { PipelineRun } from "../db/queries.js";
@@ -129,17 +129,24 @@ export async function dispatchDeployAgent(
  *  guardrail AND the pre-deploy gate. The caller triggering it IS the approval. Reuses
  *  the repo's `deploy` phase command + identity, on the branch. Shared by the REST
  *  endpoint + the MCP tool. Ships the branch to the SHARED staging env. */
-export async function deployAgentBranch(manager: AgentManager, agent: AgentRecord): Promise<{ runId: string; agentId?: string }> {
+export async function deployAgentBranch(
+  manager: AgentManager, agent: AgentRecord, opts: { approvedBy?: string } = {}
+): Promise<{ runId: string; agentId?: string }> {
   if (!agent.repo_url || !agent.branch || !agent.created_by_user_id) throw { status: 400, message: "Agent has no repo/branch to deploy" };
   const r = await resolvePhase(agent.created_by_user_id, agent.repo_url, agent.branch, "deploy", { allowAnyRef: true });
+  // A person's click is the approval. Without one (an API token), a deploy that needs a
+  // person (the repo's deploy approval, or the file's gate) is refused before any run exists.
+  const held = heldMessage(agent.repo_url, r);
+  if (held && !opts.approvedBy) throw { status: 403, message: held };
   const runId = `run_${nanoid(12)}`;
   await queries.insertPipelineRun({ id: runId, repoUrl: agent.repo_url, ref: agent.branch, phase: "deploy", status: "running", createdByUserId: agent.created_by_user_id, agentId: agent.id });
+  if (opts.approvedBy) await queries.setPipelineRunApprovedBy(runId, opts.approvedBy);
   const run = (await queries.getPipelineRun(runId))!;
   if (runsAsAgent(r.ph)) {
     const deployAgentId = await dispatchDeployAgent(manager, run, r.ph);
     return { runId, agentId: deployAgentId };
   }
-  await launchResolved(runId, agent.repo_url, agent.branch, r);
+  await launchResolved(runId, agent.repo_url, agent.branch, r, undefined, opts.approvedBy ? { approvedBy: opts.approvedBy } : undefined);
   return { runId };
 }
 
