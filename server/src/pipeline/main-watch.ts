@@ -7,6 +7,12 @@
  * main and notifies loudly if they fail. State lives in app_settings
  * (`main_watch:<repo>`), so it survives restarts and never double-launches.
  *
+ * Push-triggered phases (`on_push: true`, only on a repo whose deploy approval an
+ * admin set to 'not_required'; see pipeline/approval.ts) start with the tests, at
+ * the pushed commit: each waits for the test phases it `needs` to pass on that
+ * commit, runs one at a time per repo, and is skipped when main has moved on
+ * before it starts. Each run's final commit status is posted as it finishes.
+ *
  * One sweep per repo at a time: a launch can wait minutes on an image build, and
  * a second sweep reading the half-updated state would launch the same phases
  * again and overwrite the first one's saved run ids. A tick that finds a repo's
@@ -16,11 +22,12 @@ import { nanoid } from "nanoid";
 import * as queries from "../db/queries.js";
 import { getCipher } from "../crypto/cipher.js";
 import { getBranchHead, getCommitMessage, setCommitStatus, isRetryableStatus, type CommitState } from "../forge/github.js";
-import { resolvePhase, launchResolved, listTestPhases, ensurePhaseImages } from "./service.js";
+import { resolvePhase, launchResolved, listTestPhases, listPushPhases, ensurePhaseImages } from "./service.js";
 import { pipelineRunPodExists, isQuotaRefusal } from "../agent/pod-dispatcher.js";
 import { sendNotification } from "../notifications/ntfy.js";
 import { prewarmRepoImage } from "../agent/image-prewarm.js";
 import { config } from "../config.js";
+import { normalizeGitUrl } from "../utils/git.js";
 import { logger } from "../utils/logger.js";
 
 /** A run's final commit status the host hasn't taken yet (5xx, network error). */
@@ -52,6 +59,11 @@ export interface WatchState {
   imagesReady?: boolean;
   /** When the namespace quota first refused a launch of `sha`, with none started since. */
   quotaSince?: number;
+  /** Push-triggered phases of `sha` not started yet, each with the test phases that must
+   *  pass on `sha` first. A sweep moves one to `queued` once it may start. */
+  waiting?: Array<{ phase: string; needs: string[] }>;
+  /** Runs in `runIds` whose final status the host has taken (posted as each finished). */
+  posted?: string[];
   /** A newer head seen while `sha` was testing or settling, and when first seen. */
   nextSha?: string;
   nextSeenAt?: number;
@@ -99,7 +111,7 @@ export function nextWatchAction(
   if (state?.status === "testing") {
     if (state.sha !== head && !coalesce) return "launch"; // test the NEW head
     const queued = state.queued?.length ?? 0;
-    if (queued === 0 && runs.every(isTerminal)) return "conclude";
+    if (queued === 0 && !state.waiting?.length && runs.every(isTerminal)) return "conclude";
     if (queued > 0 && runs.filter((r) => !isTerminal(r)).length < (cap > 0 ? cap : Infinity)) return "fill";
     return "wait";
   }
@@ -213,7 +225,7 @@ async function startPhases(repoUrl: string, userId: string, token: string, st: W
   let imageErrors: Record<string, string> = {};
   if (!st.imagesReady) {
     try {
-      imageErrors = await ensurePhaseImages(repoUrl, sha, "main", [...phases, ...st.queued], token);
+      imageErrors = await ensurePhaseImages(repoUrl, sha, "main", [...phases, ...st.queued, ...(st.waiting ?? []).map((w) => w.phase)], token);
       st.imagesReady = true;
     } catch (err) {
       // Couldn't even read the pipeline file: each launch checks its own images, as before.
@@ -227,6 +239,17 @@ async function startPhases(repoUrl: string, userId: string, token: string, st: W
       st.runIds.push(runId);
     }
     st.queued = st.queued.filter((p) => !imageErrors[p]);
+    // Likewise a push-triggered phase still waiting: it would launch later with imagesReady set.
+    for (const w of (st.waiting ?? []).filter((w) => imageErrors[w.phase])) {
+      const runId = `run_${nanoid(12)}`;
+      await insertRun(runId, w.phase);
+      await failRun(runId, w.phase, imageErrors[w.phase]);
+      st.runIds.push(runId);
+    }
+    if (st.waiting) {
+      st.waiting = st.waiting.filter((w) => !imageErrors[w.phase]);
+      if (!st.waiting.length) delete st.waiting;
+    }
     await saveState(repoUrl, st);
   }
 
@@ -273,6 +296,55 @@ async function startPhases(repoUrl: string, userId: string, token: string, st: W
     }
     await settle([runId]);
   }
+}
+
+/** Move the head's waiting push-triggered phases on (st is saved by the caller):
+ *  - main has moved past the head: not run (an aborted run says why);
+ *  - a test phase it needs didn't pass on the head: not run (likewise);
+ *  - every one it needs passed, and no other run of the phase is unfinished on the
+ *    repo (one at a time): queued, for this sweep to start;
+ *  - otherwise it keeps waiting. Returns whether anything changed. */
+async function promoteWaiting(repoUrl: string, userId: string, head: string, st: WatchState,
+  runs: Array<{ id: string; phase: string; status: string }>): Promise<boolean> {
+  if (!st.waiting?.length) return false;
+  const still: NonNullable<WatchState["waiting"]> = [];
+  let changed = false;
+  const notRun = async (phase: string, why: string) => {
+    const id = `run_${nanoid(12)}`;
+    await queries.insertPipelineRun({ id, repoUrl, ref: "main", phase, status: "pending", createdByUserId: userId, agentId: null });
+    await queries.updatePipelineRun(id, { status: "aborted", log: `main-watch did not start ${phase} @ ${st.sha.slice(0, 7)}: ${why}`, completed: true });
+    st.runIds.push(id);
+    changed = true;
+    logger.info({ repoUrl, head: st.sha.slice(0, 7), phase, why }, "main-watch: push phase not started");
+  };
+  for (const w of st.waiting) {
+    if (head !== st.sha) { await notRun(w.phase, `main moved on to ${head.slice(0, 7)} before it started`); continue; }
+    const needRuns = w.needs.map((n) => runs.find((r) => r.phase === n));
+    const failed = needRuns.find((r) => r && isTerminal(r) && r.status !== "passed");
+    if (failed) { await notRun(w.phase, `${failed.phase} ${failed.status} on this commit`); continue; }
+    if (needRuns.some((r) => !r || !isTerminal(r))) { still.push(w); continue; }
+    if (await queries.getUnfinishedPhaseRun(repoUrl, w.phase, st.runIds)) { still.push(w); continue; }
+    st.queued = [...(st.queued ?? []), w.phase];
+    changed = true;
+  }
+  if (still.length) st.waiting = still; else delete st.waiting;
+  return changed;
+}
+
+/** Post the final status of each of the head's runs that has finished and isn't
+ *  posted yet: a short phase's result shows while a long one still runs. One try
+ *  each; what the host doesn't take now is posted by a later sweep, or at conclude
+ *  (with its retries). Returns whether anything was posted. */
+async function postFinishedStatuses(repoUrl: string, token: string, st: WatchState,
+  runs: Array<{ id: string; status: string }>, now: number): Promise<boolean> {
+  if (!config.commitStatus) return false;
+  const due = runs.filter((r) => isTerminal(r) && !(st.posted ?? []).includes(r.id));
+  if (!due.length) return false;
+  const left = await postFinalStatuses(repoUrl, token, due.map((r) => ({ sha: st.sha, runId: r.id, since: now })), now, false);
+  const taken = due.filter((r) => !left.some((l) => l.runId === r.id)).map((r) => r.id);
+  if (!taken.length) return false;
+  st.posted = [...(st.posted ?? []), ...taken];
+  return true;
 }
 
 /** Runs still marked as launching when a sweep starts: the process that was launching
@@ -356,12 +428,23 @@ async function sweepRepoOnce(repoUrl: string, userId: string): Promise<void> {
     await saveState(repoUrl, state);
   }
   if (state?.status === "testing" && state.launching?.length) state = await recoverInterruptedLaunches(repoUrl, state);
-  const runs = state?.status === "testing"
+  const loadRuns = async () => state?.status === "testing"
     ? (await Promise.all(state.runIds.map((id) => queries.getPipelineRun(id)))).flatMap((r) => (r ? [r] : []))
     : [];
+  let runs = await loadRuns();
+  if (state?.status === "testing" && await promoteWaiting(repoUrl, userId, head, state, runs)) {
+    await saveState(repoUrl, state);
+    runs = await loadRuns();
+  }
   const opts = { settleSeconds: config.mainWatchSettleSeconds, maxParallel: config.mainWatchMaxParallel, now };
+  const action = nextWatchAction(head, state, runs, opts);
+  // Runs of the head that finished: their statuses now, not when the slowest phase is done
+  // (a sweep that concludes posts them itself, with retries).
+  if (state?.status === "testing" && action !== "conclude" && await postFinishedStatuses(repoUrl, token, state, runs, now)) {
+    await saveState(repoUrl, state);
+  }
 
-  switch (nextWatchAction(head, state, runs, opts)) {
+  switch (action) {
     case "settle":
       if (!state) await saveState(repoUrl, { sha: "", status: "green", runIds: [], nextSha: head, nextSeenAt: now });
       return;
@@ -374,17 +457,23 @@ async function sweepRepoOnce(repoUrl: string, userId: string): Promise<void> {
       // main moved — maybe the repo's agent.Dockerfile or a lockfile it bakes did
       // too. Build the new toolchain image now, not when the next agent waits on it.
       void prewarmRepoImage(repoUrl, userId);
-      const phases = await listTestPhases(userId, repoUrl, head);
-      if (phases.length === 0) {
+      const tests = await listTestPhases(userId, repoUrl, head);
+      // Push-triggered phases: only on a repo whose deploy approval allows them (listPushPhases
+      // returns none otherwise). Each waits its turn: see promoteWaiting.
+      const push = await listPushPhases(userId, repoUrl, head);
+      if (tests.length === 0 && push.length === 0) {
         await saveState(repoUrl, { sha: head, status: "no-tests", runIds: [], ...owed(state) });
         return;
       }
+      const st: WatchState = { sha: head, status: "testing", runIds: [], queued: [...tests], ...(push.length ? { waiting: push } : {}), ...owed(state) };
+      await promoteWaiting(repoUrl, userId, head, st, []);
+      const phases = st.queued!;
       const cap = opts.maxParallel > 0 ? opts.maxParallel : phases.length;
       const first = phases.slice(0, cap), queued = phases.slice(cap);
       for (const phase of queued) await postStatus(repoUrl, head, token, phase, "pending", "queued", undefined, false);
-      const st: WatchState = { sha: head, status: "testing", runIds: [], queued: [...first, ...queued], ...owed(state) };
+      for (const w of st.waiting ?? []) await postStatus(repoUrl, head, token, w.phase, "pending", w.needs.length ? `waiting for ${w.needs.join(", ")}` : "waiting", undefined, false);
       await startPhases(repoUrl, userId, token, st, first);
-      logger.info({ repoUrl, head: head.slice(0, 7), phases, queued }, "Main moved — testing it");
+      logger.info({ repoUrl, head: head.slice(0, 7), phases: tests, push: push.map((p) => p.phase), queued }, "Main moved — testing it");
       return;
     }
     case "fill": {
@@ -401,7 +490,8 @@ async function sweepRepoOnce(repoUrl: string, userId: string): Promise<void> {
       // Every phase's final status, tried a few times each. Whatever the host still
       // hasn't taken keeps the head "concluding": later sweeps post it again, so a
       // "pending" never stays on the commit because of one bad answer.
-      const notTaken = await postFinalStatuses(repoUrl, token, runs.map((r) => ({ sha: st.sha, runId: r.id, since: now })), now, true);
+      const notTaken = await postFinalStatuses(repoUrl, token,
+        runs.filter((r) => !(st.posted ?? []).includes(r.id)).map((r) => ({ sha: st.sha, runId: r.id, since: now })), now, true);
       const concluded = withUnposted(
         { sha: st.sha, status: "concluding", result, runIds: st.runIds, ...(st.nextSha && st.nextSha !== st.sha ? { nextSha: st.nextSha, nextSeenAt: st.nextSeenAt } : {}) },
         [...(st.unposted ?? []), ...notTaken]
@@ -443,6 +533,21 @@ export function startMainWatch(): void {
   if (timer || config.agentExecution !== "pod") return;
   timer = setInterval(() => { void sweepAllRepos(); }, config.mainWatchIntervalSeconds * 1000);
   logger.info({ intervalSeconds: config.mainWatchIntervalSeconds }, "Main watcher started");
+}
+
+/** A run on main finished: sweep its repo now rather than at the next tick, so its
+ *  status is posted and a phase waiting on it starts without waiting out the interval.
+ *  Does nothing unless the watcher runs, or while the repo is mid-sweep (that sweep, or
+ *  the next tick, sees the run). Never throws. */
+export async function nudgeMainWatch(repoUrl: string): Promise<void> {
+  if (!timer) return;
+  try {
+    const key = normalizeGitUrl(repoUrl).replace(/\.git$/, "");
+    const watched = (await queries.getWatchedRepos(config.mainWatchRepos)).find((r) => r.repo_url === key);
+    if (watched) await sweepRepo(watched.repo_url, watched.user_id);
+  } catch (err) {
+    logger.warn({ repoUrl, err: errorText(err) }, "main-watch: sweep after a finished run failed");
+  }
 }
 
 export function stopMainWatch(): void {

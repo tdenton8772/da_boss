@@ -8,6 +8,8 @@ const h = vi.hoisted(() => ({
   head: "",
   message: "a change",
   phases: [] as string[],
+  /** Push-triggered phases the service reports (it returns none on a repo at 'required'). */
+  push: [] as Array<{ phase: string; needs: string[] }>,
   launched: [] as Array<{ runId: string; phase: string; sha?: string; imagesReady?: boolean }>,
   /** Each "build this head's images" pass: the repo and the phases it covered. */
   imagePasses: [] as Array<{ repoUrl: string; fileRef: string; buildRef: string; phases: string[] }>,
@@ -28,6 +30,7 @@ const h = vi.hoisted(() => ({
 
 vi.mock("../src/pipeline/service.js", () => ({
   listTestPhases: async () => h.phases,
+  listPushPhases: async () => h.push,
   resolvePhase: async (_userId: string, _repoUrl: string, _ref: string, phase: string) => ({ ph: { command: "true" }, secrets: {}, gitToken: "t", phase }),
   launchResolved: async (runId: string, _repoUrl: string, _ref: string, r: { phase: string }, sha?: string, opts?: { imagesReady?: boolean }) => {
     h.attempts.push(r.phase);
@@ -106,7 +109,7 @@ beforeEach(async () => {
   await queries.createUser({ id: USER, email: "watch@example.test" });
   await queries.upsertUserGitCredential(USER, await new LocalAesCipher(KEY).encrypt("token"));
   Object.assign(h, {
-    head: SHA_A, message: "a change", phases: [], launched: [], notes: [], posts: [], answer: () => 201,
+    head: SHA_A, message: "a change", phases: [], push: [], launched: [], notes: [], posts: [], answer: () => 201,
     imagePasses: [], imageBuild: () => {}, imageErrors: {}, pods: new Set<string>(), attempts: [], refuse: () => null,
   });
   Object.assign(config, { commitStatus: true, commitStatusRetrySeconds: [0, 0], publicUrl: "", mainWatchSettleSeconds: 0, mainWatchMaxParallel: 0, mainWatchQuotaWaitMinutes: 30 });
@@ -507,5 +510,85 @@ describe("a launch the namespace quota refuses", () => {
     await sweep();
     expect((await runsOf()).map((r) => [r.phase, r.status]).sort()).toEqual([["test-api", "error"], ["test-web", "pending"]]);
     expect((await getState()).queued).toEqual([]);
+  });
+});
+
+describe("push-triggered phases (on_push, on a repo whose deploy approval allows them)", () => {
+  const finish = async (phase: string, status: string) =>
+    queries.updatePipelineRun(h.launched.find((l) => l.phase === phase)!.runId, { status, completed: true });
+  const runsBy = async (phase: string) => (await runsOf()).filter((r) => r.phase === phase);
+
+  it("waits for the tests it needs, then runs at the pushed commit; each status shows as its run finishes", async () => {
+    h.phases = ["test-api", "test-web"];
+    h.push = [{ phase: "ship", needs: ["test-api"] }];
+    await sweep();
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api", "test-web"]);
+    expect((await getState()).waiting).toEqual([{ phase: "ship", needs: ["test-api"] }]);
+    expect(postsFor("daboss/ship")).toEqual([{ sha: SHA_A, context: "daboss/ship", state: "pending" }]);
+
+    // test-api passes while test-web still runs: its success is on the commit now, and ship starts.
+    await finish("test-api", "passed");
+    await sweep();
+    expect(postsFor("daboss/test-api").map((p) => p.state)).toEqual(["pending", "success"]);
+    await sweep(); // the promoted phase launches on the fill
+    expect(h.launched.find((l) => l.phase === "ship")).toMatchObject({ sha: SHA_A });
+    expect((await getState()).status).toBe("testing");
+
+    await finish("test-web", "passed");
+    await finish("ship", "passed");
+    await sweep();
+    expect((await getState()).status).toBe("green");
+    // Each phase's final status once: test-api's early one isn't posted again at conclude.
+    expect(postsFor("daboss/test-api").map((p) => p.state)).toEqual(["pending", "success"]);
+    expect(postsFor("daboss/ship").at(-1)!.state).toBe("success");
+  });
+
+  it("is not run when a test it needs fails on that commit", async () => {
+    h.phases = ["test-api"];
+    h.push = [{ phase: "ship", needs: ["test-api"] }];
+    await sweep();
+    await finish("test-api", "failed");
+    await sweep();
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api"]);
+    expect((await runsBy("ship"))[0]).toMatchObject({ status: "aborted", log: expect.stringContaining("test-api failed on this commit") });
+    await sweep();
+    expect((await getState()).status).toBe("red");
+  });
+
+  it("is skipped when main moved on before it started (a superseded head)", async () => {
+    config.mainWatchSettleSeconds = 60; // coalescing: the head under test concludes before the next one launches
+    await queries.insertPipelineRun({ id: "run_api_a", repoUrl: REPO, ref: "main", phase: "test-api", status: "running", createdByUserId: USER });
+    await setState({ sha: SHA_A, status: "testing", runIds: ["run_api_a"], queued: [], waiting: [{ phase: "ship", needs: ["test-api"] }] });
+    h.head = SHA_B;
+    await sweep();
+    expect((await runsBy("ship"))[0]).toMatchObject({ status: "aborted", log: expect.stringContaining(`main moved on to ${SHA_B.slice(0, 7)}`) });
+    expect(h.launched).toEqual([]);
+  });
+
+  it("runs one at a time per repo: an unfinished run of the phase holds the next one", async () => {
+    await queries.insertPipelineRun({ id: "run_ship_old", repoUrl: REPO, ref: "main", phase: "ship", status: "running", createdByUserId: USER });
+    h.phases = ["test-api"];
+    h.push = [{ phase: "ship", needs: [] }];
+    await sweep();
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api"]);
+    expect((await getState()).waiting).toEqual([{ phase: "ship", needs: [] }]);
+    await queries.updatePipelineRun("run_ship_old", { status: "passed", completed: true });
+    await sweep();
+    await sweep();
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api", "ship"]);
+  });
+
+  it("with no needs, starts with the tests in the first sweep", async () => {
+    h.phases = ["test-api"];
+    h.push = [{ phase: "ship", needs: [] }];
+    await sweep();
+    expect(h.launched.map((l) => l.phase)).toEqual(["test-api", "ship"]);
+    expect(h.launched.every((l) => l.sha === SHA_A)).toBe(true);
+  });
+
+  it("a repo with only push-triggered phases (no tests) still runs them", async () => {
+    h.push = [{ phase: "ship", needs: [] }];
+    await sweep();
+    expect(h.launched.map((l) => l.phase)).toEqual(["ship"]);
   });
 });

@@ -11,13 +11,22 @@ import { launchPipelineRunner } from "../agent/pod-dispatcher.js";
 import { ensurePipelineImages, imagesToEnsure } from "../agent/image-builder.js";
 import { parsePipeline, PIPELINE_PATH, isTestPhase, applyTrustedPolicy, TRUSTED_REF, type PipelinePhase } from "./config.js";
 import { produceReview } from "./review.js";
+import { getDeployApproval, personRequired, approvalRequiredMessage, type DeployApproval } from "./approval.js";
 import { logger } from "../utils/logger.js";
 import type { AgentRecord } from "../types/agent.js";
 
 export const secretEnvName = (n: string): string => n.toUpperCase().replace(/[^A-Z0-9]/g, "_");
 
 export interface ResolvedPhase {
+  /** The phase's name in the pipeline file. */
+  phase?: string;
+  /** As it may run here: `gate` is "human" when the file asks for a person OR the
+   *  repo's deploy approval requires one (heldBy says which). */
   ph: PipelinePhase;
+  /** Why this run needs a person, if it does: the repo's setting, or the file's gate. */
+  heldBy?: "repo" | "file" | null;
+  /** The repo's deploy approval when it was resolved. */
+  approval?: DeployApproval;
   secrets: Record<string, string>;
   gitToken: string;
   /** Latest passed artifact of the phase named by `artifact_from`, if declared —
@@ -62,7 +71,12 @@ export async function resolvePhase(
     trustedPh = trustedYaml ? parsePipeline(trustedYaml).phases[phaseName] : undefined;
   }
   // allowAnyRef is only passed by a person's explicit "run this branch" action (deployAgentBranch).
-  const ph = applyTrustedPolicy(branchPh, trustedPh, ref, { personApprovedBranch: opts?.allowAnyRef === true });
+  let ph = applyTrustedPolicy(branchPh, trustedPh, ref, { personApprovedBranch: opts?.allowAnyRef === true });
+  // The repo's deploy approval (set in da_boss, not the repo) can only ADD a gate: on a
+  // repo at 'required', every phase but its tests waits for a person, whatever the file says.
+  const approval = await getDeployApproval(repoUrl);
+  const heldBy: ResolvedPhase["heldBy"] = ph.gate === "human" ? "file" : personRequired(approval, phaseName) ? "repo" : null;
+  if (heldBy === "repo") ph = { ...ph, gate: "human" };
   if (ph.only_ref && ref !== ph.only_ref && !opts?.allowAnyRef) {
     throw { status: 400, message: `Phase '${phaseName}' may only run on '${ph.only_ref}' (got '${ref ?? "default"}'). Deploy from the trusted ref, not a PR branch.` };
   }
@@ -83,13 +97,28 @@ export async function resolvePhase(
     }
     seedArtifact = latest.artifact;
   }
-  return { ph, secrets, gitToken, seedArtifact };
+  return { phase: phaseName, ph, secrets, gitToken, seedArtifact, heldBy, approval };
+}
+
+/** Why `r` can't run without a person, or null if it can. */
+export function heldMessage(repoUrl: string, r: ResolvedPhase): string | null {
+  if (r.ph.gate !== "human") return null;
+  const phase = r.phase ?? "this phase";
+  return r.heldBy === "repo"
+    ? approvalRequiredMessage(repoUrl, phase)
+    : `'${phase}' has gate: human in ${PIPELINE_PATH}: it runs only when a person approves it.`;
 }
 
 export async function launchResolved(
   runId: string, repoUrl: string, ref: string | undefined, r: ResolvedPhase, sha?: string,
-  opts?: { imagesReady?: boolean }
+  opts?: { imagesReady?: boolean; approvedBy?: string }
 ): Promise<void> {
+  // The one check every launch passes: a phase that needs a person (its file's gate, or
+  // the repo's deploy approval) starts only with a person's approval in hand. The
+  // approve click, a person's branch deploy, and an `after:` phase riding on an approved
+  // run pass approvedBy; nothing else can.
+  const held = heldMessage(repoUrl, r);
+  if (held && !opts?.approvedBy) throw { status: 403, message: held };
   // Build any toolchain images the phase declares a `build:` for, if they're missing
   // from the registry (kaniko); reuse them if present. Keeps image definitions in the
   // repo and self-bootstraps a fresh registry. A build failure fails the launch — the
@@ -234,6 +263,21 @@ export async function listTestPhases(userId: string, repoUrl: string, ref: strin
   return Object.keys(pipeline.phases).filter(isTestPhase);
 }
 
+/** The phases main-watch may start on a push (`on_push: true` in the pipeline file at
+ *  `ref`), each with the test phases it waits for. Empty when the repo's deploy approval
+ *  is 'required': the file can't grant itself that. */
+export async function listPushPhases(userId: string, repoUrl: string, ref: string | undefined): Promise<Array<{ phase: string; needs: string[] }>> {
+  if ((await getDeployApproval(repoUrl)) !== "not_required") return [];
+  const gitCred = await queries.getUserGitCredential(userId);
+  if (!gitCred) return [];
+  const gitToken = await getCipher().decrypt({ ciphertext: gitCred.ciphertext, nonce: gitCred.nonce, keyRef: gitCred.key_ref });
+  const yamlText = await getFileContents(repoUrl, PIPELINE_PATH, ref, gitToken);
+  if (!yamlText) return [];
+  return Object.entries(parsePipeline(yamlText).phases)
+    .filter(([, ph]) => ph.on_push)
+    .map(([phase, ph]) => ({ phase, needs: ph.needs ?? [] }));
+}
+
 /** Run ALL of the repo's test phases for an agent's branch (each a linked run) so
  *  every suite gates the PR. The completion listener aggregates: the PR is gated
  *  green / landed only when every test phase passed. Throws {status:404} if the
@@ -258,7 +302,7 @@ export async function runTestPhasesForAgent(
  *  covers them (e.g. a store deploy you approved also refreshes the downloadable build). Returns the runs
  *  started; a phase that can't be resolved is logged and skipped. */
 export async function runPhasesAfter(run: { id: string; phase: string; repo_url: string | null; git_ref: string | null;
-  created_by_user_id: string | null; status: string }): Promise<Array<{ phase: string; runId: string }>> {
+  created_by_user_id: string | null; status: string; approved_by?: string | null }): Promise<Array<{ phase: string; runId: string }>> {
   if (run.status !== "passed" || !run.repo_url || !run.created_by_user_id) return [];
   if ((run.git_ref || TRUSTED_REF) !== TRUSTED_REF) return [];
   const gitCred = await queries.getUserGitCredential(run.created_by_user_id);
@@ -271,11 +315,18 @@ export async function runPhasesAfter(run: { id: string; phase: string; repo_url:
   for (const name of names) {
     try {
       const r = await resolvePhase(run.created_by_user_id, run.repo_url, TRUSTED_REF, name);
+      // A phase that needs a person rides on its trigger's approval, and only on one: after a
+      // run nobody approved (a test, or any ungated phase) it doesn't start.
+      const held = heldMessage(run.repo_url, r);
+      if (held && !run.approved_by) {
+        logger.warn({ after: run.id, phase: name, reason: held }, "pipeline: after-phase not started: needs a person, and its trigger had no approval");
+        continue;
+      }
       const runId = `run_${nanoid(12)}`;
       await queries.insertPipelineRun({ id: runId, repoUrl: run.repo_url, ref: TRUSTED_REF, phase: name, status: "pending",
         createdByUserId: run.created_by_user_id, agentId: null });
-      await queries.updatePipelineRun(runId, { log: `Started after ${run.phase} run ${run.id} passed (after: ${run.phase})` });
-      await launchResolved(runId, run.repo_url, TRUSTED_REF, r);
+      await queries.updatePipelineRun(runId, { log: `Started after ${run.phase} run ${run.id} passed (after: ${run.phase})${run.approved_by ? `, approved by ${run.approved_by}` : ""}` });
+      await launchResolved(runId, run.repo_url, TRUSTED_REF, r, undefined, run.approved_by ? { approvedBy: run.approved_by } : undefined);
       started.push({ phase: name, runId });
       logger.info({ after: run.id, phase: name, runId }, "pipeline: phase started after its trigger passed");
     } catch (err) {

@@ -10,4 +10,6 @@ export interface AuthedUser {
   via?: "session" | "token";
   /** Scopes granted to an API token (empty for session auth, which is unscoped). */
   scopes?: string[];
+  /** An API token's repo allow-list for starting deploys; null/absent = not limited. */
+  deployRepos?: string[] | null;
 }

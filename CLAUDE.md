@@ -65,13 +65,14 @@ MCP clients ──POST /mcp──▶                 │                       �
 | `agent/tool-policy.ts` | Shared safe/escalate tool policy (`auto`/`ask`/`strict`) — single source of truth for boss handler AND pod worker |
 | `agent/permissions.ts` | In-process `canUseTool` + permission resolution |
 | `agent/templates.ts` | Built-in templates (PR Adopter, Code Reviewer, …) |
-| `pipeline/config.ts` | Parses `.daboss/pipeline.yaml` (phases: command/image/build/requires/params/gate/only_ref/adapter/lease/services/service_account/agent/schedule/artifact_from/expose_to_agents/timeout_minutes) |
+| `pipeline/config.ts` | Parses `.daboss/pipeline.yaml` (phases: command/image/build/requires/params/gate/only_ref/adapter/lease/services/service_account/agent/schedule/artifact_from/expose_to_agents/timeout_minutes/after/on_push/needs) |
+| `pipeline/approval.ts` | **Per-repo deploy approval** (admin-set in da_boss, never in the repo; default `required`): at `required` every phase but tests needs a person whatever its `gate:`, no `on_push`, no token deploys. Enforced at one point: `resolvePhase` adds the gate, `launchResolved` refuses a held phase without `approvedBy` (only the approve click, a person's branch deploy, or an `after:` phase riding on an approved run pass one). Token `deploy_repos` allow-list |
 | `pipeline/service.ts` | Phase resolution + launch; test phases; deploy-gate tests; artifact seeding (`$DABOSS_SEED`, ≤900KB) |
 | `pipeline/runner.ts` / `recorder.ts` | Pipeline pod entrypoint; recorder sidecar writes `/work/.daboss/{exit,log,artifact}` |
 | `pipeline/completion.ts` | `LISTEN daboss_pipeline_done` → PR comment, ready-on-green, land-on-pass merge, propose deploy |
 | `pipeline/review-agent.ts` / `review-logic.ts` / `review.ts` | Review AGENT dispatch (`review_agent` role — inherits the reviewed agent's model by default), verdict extraction (`reviewer` role) → `merge|fix|hold`; fork PRs via `refs/pull/N/head` (untrusted) |
 | `pipeline/deploy-agent.ts` | Deploy agent dispatch, branch→staging deploys, deploy-run reconciliation |
-| `pipeline/main-watch.ts` | Polls active repos' main HEAD; re-runs test phases when it moves (manual merges bypass da_boss). One sweep per repo at a time; a phase is recorded in flight before its launch, and a head's images are built once before its first pod |
+| `pipeline/main-watch.ts` | Polls active repos' main HEAD; re-runs test phases when it moves (manual merges bypass da_boss), plus `on_push` phases where the repo's deploy approval allows (each waits for its `needs` on the same commit, one at a time per repo, skipped once main moves on). One sweep per repo at a time; a phase is recorded in flight before its launch, and a head's images are built once before its first pod. Each run's final status is posted as it finishes; a finished main run nudges a sweep (`nudgeMainWatch`) |
 | `pipeline/scheduler.ts` | `schedule: nightly` phase sweeps |
 | `dev/config.ts` / `manifest.ts` / `dev-env.ts` / `handback.ts` | **Dev environments**: parse a repo's `.daboss/dev.yaml`; build the dev Deployment + in-pod scripts (clone/setup/start/sync — git token on stdin only) + the human's port-forward/copy commands + a local-Claude prompt; lifecycle (start → provision in background, sync, extend, stop, expiry reaper); hand-back = ensure PR + run gates + queue review |
 | `worker/index.ts` | Pod-side agent loop: clone, SDK loop, DB-mediated permissions, steer listener, uploads → `/work/uploads`, plan capture from `~/.claude/plans`, auto-commit + push + draft PR per turn, `WORKER_SCRIPT` scripted mode |
@@ -86,12 +87,12 @@ MCP clients ──POST /mcp──▶                 │                       �
 | `supervisor/credential.ts` | Headless Claude calls borrow a designated admin's vault credential; degrades to rules-only |
 | `forge/github.ts` / `sync-branch.ts` / `adopt.ts` | GitHub REST (PRs, branches, merges, comments, diffs); merge base→head else hand conflict to the agent; resolve a branch/PR#/PR URL to adopt (shared by UI + MCP) |
 | `api/router.ts` | Main REST router (~1650 lines) — agents, reviews, merge (land gate), deploys, pipeline, files, admin, budget |
-| `api/mcp.ts` | MCP Streamable-HTTP server at `POST /mcp` — 29 tools (create/control agents — `create_agent` can `adopt` an existing branch/PR; `adopt_change` hands a finished branch to gates + review with no agent run — `list_models`, dev envs: `start_dev_env`/`get_dev_env`/`sync_dev_env`/`stop_dev_env`/`handback_change`, uploads: `list_agent_files`/`read_agent_file`, reviews, deploys, checks) |
+| `api/mcp.ts` | MCP Streamable-HTTP server at `POST /mcp` — 30 tools (create/control agents — `create_agent` can `adopt` an existing branch/PR; `adopt_change` hands a finished branch to gates + review with no agent run — `list_models`, dev envs: `start_dev_env`/`get_dev_env`/`sync_dev_env`/`stop_dev_env`/`handback_change`, uploads: `list_agent_files`/`read_agent_file`, reviews, deploys (`deploy_branch` refused for a token on a repo at `required` or outside the token's `deploy_repos`; `get_deploy_policy` reads the setting), checks) |
 | `api/auth.ts` / `tokens.ts` | Local (scrypt, first user = admin) + provider-neutral OIDC; `dbt_` API tokens, scoped, default-deny |
 | `api/live-relay.ts` / `websocket.ts` | PG LISTEN → in-process bus → WS broadcast |
 | `api/agent-status.ts` | Canonical rolled-up `status` (testing/reviewing/ready/landing/merged/deploying/deployed/…) — server-computed wins in UI |
 | `api/discovery.ts` / `usage.ts` | Import host `~/.claude` sessions; Claude account usage widget |
-| `db/` | pg pool; **37 migrations** (`migrations.ts`); ALL SQL in `queries.ts` (async, `$N` params, no raw SQL elsewhere) |
+| `db/` | pg pool; **38 migrations** (`migrations.ts`); ALL SQL in `queries.ts` (async, `$N` params, no raw SQL elsewhere) |
 | `crypto/cipher.ts` | `SecretCipher` seam — `local` AES-256-GCM today; KMS/Vault are config seams, no provider hardcoding |
 | `tokens/budget.ts` | Daily/monthly budgets, priority-tier pause |
 | `testing/` | Live-agent scenarios, scripted land-conflict fixture, hidden `usr_test_harness` user |
@@ -103,9 +104,9 @@ Pages: `Dashboard` (agent grid, search/filter/sort, budget, usage), `AgentDetail
 
 Notable components: `PermissionDialog` (per-tool approval incl. AskUserQuestion + ExitPlanMode plan review), `AgentActivity` (linked runs + child agents with inline logs), `PipelineBuilder` (authors `.daboss/pipeline.yaml`, live-validated against the server parser), `CreateAgentForm` (templates, PR/branch adoption, model + effort pickers fed by `GET /api/models`), `ModelDefaultsPanel` (admin: per-role model + effort, catalog refresh). `agentStatus.ts` derives one status everywhere; server-computed `status` wins.
 
-### Database (Postgres, 37 migrations, 24 tables)
+### Database (Postgres, 38 migrations, 25 tables)
 
-`agents`, `agent_events`, `agent_commands`, `agent_files`, `token_usage`, `permission_requests`, `budget_config`, `supervisor_runs`, `audit_log`, `fleet_nodes`, `users`, `user_credentials`, `user_git_credentials`, `user_secrets`, `offboarded_identities`, `app_settings`, `dev_envs`, `leases`, `intents`, `dev_delta_materialization`, `pipeline_runs`, `reviews`, `api_tokens`, `schema_version`.
+`agents`, `agent_events`, `agent_commands`, `agent_files`, `token_usage`, `permission_requests`, `budget_config`, `supervisor_runs`, `audit_log`, `fleet_nodes`, `users`, `user_credentials`, `user_git_credentials`, `user_secrets`, `offboarded_identities`, `app_settings`, `dev_envs`, `leases`, `intents`, `dev_delta_materialization`, `pipeline_runs`, `reviews`, `api_tokens`, `repo_policies`, `schema_version`.
 
 ### Agent state machine + status
 

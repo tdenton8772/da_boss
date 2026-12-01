@@ -10,6 +10,7 @@ import { randomBytes, createHash } from "node:crypto";
 import type { Request, Response } from "express";
 import * as queries from "../db/queries.js";
 import type { AuthedUser } from "../types/auth.js";
+import { repoKey } from "../pipeline/approval.js";
 
 const TOKEN_PREFIX = "dbt_";
 
@@ -54,27 +55,38 @@ export async function resolveBearer(req: Request): Promise<AuthedUser | null> {
   if (!u) return null;
   void queries.touchApiToken(row.id).catch(() => {});
   const scopes = row.scopes ? row.scopes.split(",").map((s) => s.trim()).filter(Boolean) : [];
-  return { userId: u.id, email: u.email, name: u.display_name, role: u.role, via: "token", scopes };
+  const deployRepos = row.deploy_repos == null ? null : row.deploy_repos.split(",").map((s) => s.trim()).filter(Boolean);
+  return { userId: u.id, email: u.email, name: u.display_name, role: u.role, via: "token", scopes, deployRepos };
 }
 
 // ── Handlers (session-only via default-deny) ─────────────────────────
 const DEFAULT_SCOPES = "review:create,review:read";
 
 export async function handleCreateToken(req: Request, res: Response): Promise<void> {
-  const body = (req.body ?? {}) as { name?: string; scopes?: string[] };
+  const body = (req.body ?? {}) as { name?: string; scopes?: string[]; deploy_repos?: string[] | null };
   let scopeStr = DEFAULT_SCOPES;
   if (Array.isArray(body.scopes) && body.scopes.length) {
     const bad = body.scopes.filter((s) => !(KNOWN_SCOPES as readonly string[]).includes(s));
     if (bad.length) { res.status(400).json({ error: `Unknown scope(s): ${bad.join(", ")}` }); return; }
     scopeStr = body.scopes.join(",");
   }
+  // The repos this token may start a deploy on (an empty list: none). Left out: not
+  // limited, as tokens were before the list existed. Stored as repo keys, one form per repo.
+  let deployRepos: string | null = null;
+  if (body.deploy_repos !== undefined && body.deploy_repos !== null) {
+    if (!Array.isArray(body.deploy_repos) || body.deploy_repos.some((r) => typeof r !== "string" || !r.trim() || r.includes(","))) {
+      res.status(400).json({ error: "deploy_repos must be a list of repository URLs" }); return;
+    }
+    deployRepos = [...new Set(body.deploy_repos.map(repoKey))].join(",");
+  }
   const { token, hash } = generateToken();
   const row = await queries.createApiToken({
-    user_id: req.user!.userId, name: body.name ?? "api token", token_hash: hash, scopes: scopeStr,
+    user_id: req.user!.userId, name: body.name ?? "api token", token_hash: hash, scopes: scopeStr, deploy_repos: deployRepos,
   });
-  await queries.insertAuditLog(req.ip || null, "token.create", "user", req.user!.userId, `${row.id} [${scopeStr}]`, req.user!.userId);
+  const limit = deployRepos === null ? "" : ` deploy_repos=[${deployRepos}]`;
+  await queries.insertAuditLog(req.ip || null, "token.create", "user", req.user!.userId, `${row.id} [${scopeStr}]${limit}`, req.user!.userId);
   // Shown ONCE — never retrievable again.
-  res.status(201).json({ id: row.id, name: row.name, scopes: scopeStr, token });
+  res.status(201).json({ id: row.id, name: row.name, scopes: scopeStr, deploy_repos: deployRepos === null ? null : deployRepos.split(",").filter(Boolean), token });
 }
 
 export async function handleListTokens(req: Request, res: Response): Promise<void> {
