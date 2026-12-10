@@ -7,6 +7,7 @@ import { AgentManager } from "../src/agent/manager.js";
 import { createRouter } from "../src/api/router.js";
 import * as queries from "../src/db/queries.js";
 import { generateToken } from "../src/api/tokens.js";
+import { logExcerpt } from "../src/api/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -57,7 +58,7 @@ describe("MCP surface", () => {
       "list_reviewable_changes", "request_review", "run_checks", "deploy_branch", "sync_main", "resize_agent", "get_verdict",
       "list_deploys", "get_deploy_verdict",
       "start_dev_env", "get_dev_env", "sync_dev_env", "stop_dev_env", "handback_change",
-      "list_agent_files", "read_agent_file",
+      "list_agent_files", "read_agent_file", "list_pipeline_runs", "get_pipeline_run",
     ]) expect(tools.has(t)).toBe(true);
     await client.close();
   });
@@ -209,5 +210,75 @@ describe("MCP surface", () => {
 
   it("rejects a bogus token", async () => {
     await expect(connect(port, "dbt_bogus")).rejects.toThrow();
+  });
+  it("list_pipeline_runs + get_pipeline_run read a main run that belongs to no agent, with its sha and failing lines", async () => {
+    const repo = "https://github.com/o/r";
+    await queries.insertPipelineRun({ id: "run_main_t", repoUrl: repo, ref: "main", phase: "test-api", status: "running" });
+    const body = Array.from({ length: 300 }, (_, i) => `line ${i + 1}`);
+    body[9] = "FAIL api/users.test.ts > creates a user";
+    body[10] = "AssertionError: expected 500 to be 201";
+    await queries.updatePipelineRun("run_main_t", { status: "failed", exit_code: 1, log: body.join("\n"), completed: true });
+    await queries.insertPipelineRun({ id: "run_other", repoUrl: "https://github.com/o/other", ref: "main", phase: "test-api", status: "passed" });
+    await queries.insertPipelineRun({ id: "run_live", repoUrl: repo, ref: "main", phase: "test", status: "running" });
+    await queries.setAppSetting(`main_watch:${repo}`, JSON.stringify({ sha: "abc1234def", status: "red", runIds: ["run_main_t", "run_live"] }));
+
+    const client = await connect(port, await mintMcpToken("mcp,review:read"));
+
+    // any spelling of the repo; filters narrow it
+    const list = JSON.parse((await client.callTool({ name: "list_pipeline_runs", arguments: { repo_url: `${repo}.git`, status: "failed" } })).content[0].text);
+    expect(list.map((r: { id: string }) => r.id)).toEqual(["run_main_t"]);
+    expect(list[0].sha).toBe("abc1234def");
+    expect(list[0].has_log).toBe(true);
+    const all = JSON.parse((await client.callTool({ name: "list_pipeline_runs", arguments: { repo_url: repo } })).content[0].text);
+    expect(all.map((r: { id: string }) => r.id).sort()).toEqual(["run_live", "run_main_t"]);
+
+    // the status link itself works as the run id
+    const got = JSON.parse((await client.callTool({ name: "get_pipeline_run", arguments: { run_id: "https://daboss.example/api/pipeline/runs/run_main_t", tail_lines: 50 } })).content[0].text);
+    expect(got).toMatchObject({ id: "run_main_t", phase: "test-api", ref: "main", status: "failed", exit_code: 1, sha: "abc1234def" });
+    expect(got.log.total_lines).toBe(300);
+    expect(got.log.truncated).toBe(true);
+    expect(got.log.tail.split("\n")).toHaveLength(50);
+    expect(got.log.tail.endsWith("line 300")).toBe(true);
+    expect(got.log.failure_lines).toEqual([
+      { line: 10, text: "FAIL api/users.test.ts > creates a user" },
+      { line: 11, text: "AssertionError: expected 500 to be 201" },
+    ]);
+
+    const live = JSON.parse((await client.callTool({ name: "get_pipeline_run", arguments: { run_id: "run_live" } })).content[0].text);
+    expect(live.log).toBeNull();
+    expect(live.note).toContain("hasn't finished");
+
+    const missing = await client.callTool({ name: "get_pipeline_run", arguments: { run_id: "run_nope" } });
+    expect(missing.isError).toBe(true);
+    await client.close();
+  });
+
+  it("the run tools need review:read", async () => {
+    await queries.insertPipelineRun({ id: "run_x", repoUrl: "https://github.com/o/r", ref: "main", phase: "test", status: "passed" });
+    const client = await connect(port, await mintMcpToken("mcp,agent:create"));
+    for (const [name, args] of [["get_pipeline_run", { run_id: "run_x" }], ["list_pipeline_runs", {}]] as const) {
+      const r = await client.callTool({ name, arguments: args });
+      expect(r.isError).toBe(true);
+      expect(JSON.stringify(r.content)).toContain("review:read");
+    }
+    await client.close();
+  });
+
+  it("a review:read token may GET one run over REST (the commit status link), and nothing else under /api/pipeline", async () => {
+    await queries.insertPipelineRun({ id: "run_rest", repoUrl: "https://github.com/o/r", ref: "main", phase: "test", status: "failed" });
+    const auth = { Authorization: `Bearer ${await mintMcpToken("review:read")}` };
+    const one = await fetch(`http://127.0.0.1:${port}/api/pipeline/runs/run_rest`, { headers: auth });
+    expect(one.status).toBe(200);
+    expect((await one.json()).id).toBe("run_rest");
+    expect((await fetch(`http://127.0.0.1:${port}/api/pipeline/runs`, { headers: auth })).status).toBe(403);
+    expect((await fetch(`http://127.0.0.1:${port}/api/pipeline/runs/run_rest/approve`, { method: "POST", headers: auth })).status).toBe(403);
+    const noScope = { Authorization: `Bearer ${await mintMcpToken("mcp")}` };
+    expect((await fetch(`http://127.0.0.1:${port}/api/pipeline/runs/run_rest`, { headers: noScope })).status).toBe(403);
+  });
+
+  it("logExcerpt keeps the tail and finds failures before it", () => {
+    const e = logExcerpt("ok\nError: boom\nok\nok", 2);
+    expect(e).toEqual({ total_lines: 4, tail: "ok\nok", truncated: true, failure_lines: [{ line: 2, text: "Error: boom" }] });
+    expect(logExcerpt("a\nb", 200)).toMatchObject({ truncated: false, tail: "a\nb", failure_lines: [] });
   });
 });

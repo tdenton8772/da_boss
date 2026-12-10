@@ -1774,6 +1774,26 @@ export async function listPipelineRuns(limit = 50): Promise<PipelineRun[]> {
   return res.rows;
 }
 
+/** Pipeline runs, newest first, narrowed by whichever filters are given. `repoUrls`
+ *  holds the spellings of one repo to match (with/without .git etc.). */
+export async function findPipelineRuns(f: {
+  repoUrls?: string[]; ref?: string; phase?: string; status?: string; agentId?: string; limit: number;
+}): Promise<PipelineRun[]> {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (f.repoUrls?.length) { params.push(f.repoUrls); where.push(`repo_url = ANY($${params.length})`); }
+  if (f.ref) { params.push(f.ref); where.push(`git_ref = $${params.length}`); }
+  if (f.phase) { params.push(f.phase); where.push(`phase = $${params.length}`); }
+  if (f.status) { params.push(f.status); where.push(`status = $${params.length}`); }
+  if (f.agentId) { params.push(f.agentId); where.push(`agent_id = $${params.length}`); }
+  params.push(f.limit);
+  const res = await getPool().query<PipelineRun>(
+    `SELECT * FROM pipeline_runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC LIMIT $${params.length}`,
+    params
+  );
+  return res.rows;
+}
+
 // ── Agent file uploads (user → agent pod) ──────────────────
 export async function insertAgentFile(f: { id: string; agent_id: string; name: string; mime: string | null; size: number; bytes: Buffer }): Promise<void> {
   await getPool().query(
