@@ -214,7 +214,7 @@ function startApp(): Promise<{ server: Server; port: number; app: express.Expres
   app.use(session({ secret: "s", resave: false, saveUninitialized: false }));
   app.use(createRouter(new AgentManager(new EventEmitter())));
   return new Promise((resolve) => {
-    const server = app.listen(0, () => resolve({ server, port: (server.address() as { port: number }).port, app }));
+    const server = app.listen(0, "127.0.0.1", () => resolve({ server, port: (server.address() as { port: number }).port, app }));
   });
 }
 
