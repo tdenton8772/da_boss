@@ -130,6 +130,16 @@ async function getState(repoUrl: string): Promise<WatchState | null> {
   try { return JSON.parse(raw) as WatchState; } catch { return null; }
 }
 
+/** The main commit a main-watch run tested, while main-watch still remembers it (the
+ *  current head's runs, and runs whose final status is still being posted). Run rows
+ *  record only the ref ("main"), so older runs give null. */
+export async function watchedShaOfRun(repoUrl: string, runId: string): Promise<string | null> {
+  const st = await getState(repoUrl);
+  if (!st) return null;
+  if (st.runIds.includes(runId)) return st.sha;
+  return st.unposted?.find((u) => u.runId === runId)?.sha ?? null;
+}
+
 const saveState = (repoUrl: string, st: WatchState) => queries.setAppSetting(stateKey(repoUrl), JSON.stringify(st));
 
 const COMMIT_STATE: Record<string, CommitState> = { passed: "success", failed: "failure", error: "error", aborted: "error" };

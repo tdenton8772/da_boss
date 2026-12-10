@@ -674,7 +674,7 @@ const migrations: Migration[] = [
     `,
   },
   {
-    version: 38,
+    version: 39,
     name: "deploy_approval",
     // Per-repo deploy approval, set by an admin in da_boss (never in the repo, where
     // anyone who can push could lift it): a repo with no row needs a person's click
