@@ -16,6 +16,7 @@ import { dispatchReviewAgent } from "../pipeline/review-agent.js";
 import { deployAgentBranch } from "../pipeline/deploy-agent.js";
 import { syncMainIntoBranch } from "../forge/sync-branch.js";
 import { runTestPhasesForAgent } from "../pipeline/service.js";
+import { watchedShaOfRun } from "../pipeline/main-watch.js";
 import { resolveBearer } from "./tokens.js";
 import { checkAgentModelRequest, getModelCatalog, getModelDefaults, selectableModels, knownEffortLevels } from "../models.js";
 import { logger } from "../utils/logger.js";
@@ -54,6 +55,44 @@ const asError = (msg: string) => ({ content: [{ type: "text" as const, text: msg
 function denyIfMissing(principal: AuthedUser, scope: string): ReturnType<typeof asError> | null {
   const s = principal.scopes ?? [];
   return s.includes(scope) || s.includes("*") ? null : asError(`This token lacks the '${scope}' scope.`);
+}
+
+/** The ways one repo's URL is written in run rows (with/without .git or a slash). */
+function repoUrlSpellings(url: string): string[] {
+  const base = url.trim().replace(/\/+$/, "").replace(/\.git$/, "");
+  return [...new Set([url.trim(), base, `${base}.git`, `${base}/`])];
+}
+
+function runSummary(r: queries.PipelineRun) {
+  return {
+    id: r.id, phase: r.phase, repo_url: r.repo_url, ref: r.git_ref, status: r.status, exit_code: r.exit_code,
+    agent_id: r.agent_id, deploy_gate_run_id: r.deploy_gate_run_id,
+    created_at: r.created_at, completed_at: r.completed_at,
+    duration_seconds: r.completed_at ? Math.round((Date.parse(r.completed_at) - Date.parse(r.created_at)) / 1000) : null,
+  };
+}
+
+async function cachedSha(cache: Map<string, string | null>, repoUrl: string, runId: string): Promise<string | null> {
+  const k = `${repoUrl}\n${runId}`;
+  if (!cache.has(k)) cache.set(k, await watchedShaOfRun(repoUrl, runId).catch(() => null));
+  return cache.get(k)!;
+}
+
+const FAILURE_LINE = /\b(error|errors|fail|failed|failure|failing|panic|exception|traceback|fatal|assert(ion)?error)\b|✗|✘|×/i;
+const MAX_FAILURE_LINES = 80;
+
+/** A run log cut to what tells why it failed: its last `tail` lines, and the lines
+ *  before that which look like failures (with their line numbers). */
+export function logExcerpt(log: string, tail: number): {
+  total_lines: number; tail: string; truncated: boolean; failure_lines: Array<{ line: number; text: string }>;
+} {
+  const lines = log.split("\n");
+  const start = Math.max(0, lines.length - tail);
+  const failure_lines: Array<{ line: number; text: string }> = [];
+  for (let i = 0; i < start && failure_lines.length < MAX_FAILURE_LINES; i++) {
+    if (FAILURE_LINE.test(lines[i])) failure_lines.push({ line: i + 1, text: lines[i].slice(0, 500) });
+  }
+  return { total_lines: lines.length, tail: lines.slice(start).join("\n"), truncated: start > 0, failure_lines };
 }
 
 function buildMcpServer(manager: AgentManager, principal: AuthedUser): McpServer {
@@ -646,6 +685,66 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser): McpServer
         run_id: run.id, repo_url: run.repo_url, git_ref: run.git_ref, status: run.status,
         recommendation: run.recommendation, review: run.review,
         main_tests: gate.map((t) => ({ phase: t.phase, status: t.status, exit_code: t.exit_code })),
+      });
+    }
+  );
+
+  server.registerTool(
+    "list_pipeline_runs",
+    {
+      description:
+        "List pipeline runs (tests, deploys, scheduled phases), newest first — including runs main-watch starts when main moves, which belong to no agent. " +
+        "Filter by repo_url, ref (e.g. 'main' or a branch), phase, status (pending|running|passed|failed|error|aborted|pending_review|pending_approval|rejected) or agent_id. " +
+        "Each entry has id, phase, ref, status, exit_code, timings and, for the runs main-watch still tracks, the commit sha. Read one with get_pipeline_run. Requires 'review:read'.",
+      inputSchema: {
+        repo_url: z.string().optional().describe("Repo URL (any spelling: with or without .git)"),
+        ref: z.string().optional().describe("Git ref the run was for, e.g. 'main' or a branch name"),
+        phase: z.string().optional().describe("Phase name, e.g. 'test' or 'deploy'"),
+        status: z.string().optional().describe("Run status"),
+        agent_id: z.string().optional().describe("Only runs of this agent's change"),
+        limit: z.number().int().min(1).max(200).optional().describe("Max runs (default 20)"),
+      },
+    },
+    async ({ repo_url, ref, phase, status, agent_id, limit }) => {
+      const deny = denyIfMissing(principal, "review:read"); if (deny) return deny;
+      const runs = await queries.findPipelineRuns({
+        repoUrls: repo_url ? repoUrlSpellings(repo_url) : undefined, ref, phase, status, agentId: agent_id, limit: limit ?? 20,
+      });
+      const shas = new Map<string, string | null>();
+      return asText(await Promise.all(runs.map(async (r) => ({
+        ...runSummary(r),
+        sha: r.repo_url && !r.agent_id ? await cachedSha(shas, r.repo_url, r.id) : null,
+        has_log: !!r.log,
+      }))));
+    }
+  );
+
+  server.registerTool(
+    "get_pipeline_run",
+    {
+      description:
+        "Read one pipeline run: phase, repo, ref, the commit sha (while main-watch still tracks it), status, exit code, timings, and its log — " +
+        "the last `tail_lines` lines plus the lines that look like failures (error/fail/panic…) from anywhere in it. " +
+        "Use it to see why a gate failed, e.g. the run a daboss/<phase> commit status links to (/api/pipeline/runs/<id>). " +
+        "The log is recorded when the run finishes; a run still going has none yet. Requires 'review:read'.",
+      inputSchema: {
+        run_id: z.string().describe("The run id (run_…), e.g. from list_pipeline_runs or a commit status link"),
+        tail_lines: z.number().int().min(0).max(2000).optional().describe("How many lines from the end of the log (default 200)"),
+      },
+    },
+    async ({ run_id, tail_lines }) => {
+      const deny = denyIfMissing(principal, "review:read"); if (deny) return deny;
+      const id = run_id.trim().split("/").pop()!; // accept the status link itself
+      const run = await queries.getPipelineRun(id);
+      if (!run) return asError(`No pipeline run '${id}'.`);
+      const sha = run.repo_url && !run.agent_id ? await watchedShaOfRun(run.repo_url, run.id).catch(() => null) : null;
+      return asText({
+        ...runSummary(run),
+        sha,
+        review: run.review ?? undefined,
+        recommendation: run.recommendation ?? undefined,
+        log: run.log ? logExcerpt(run.log, tail_lines ?? 200) : null,
+        ...(run.log ? {} : { note: ["pending", "running", "pending_review", "pending_approval"].includes(run.status) ? "No log yet: the run hasn't finished." : "This run recorded no log." }),
       });
     }
   );
