@@ -158,7 +158,7 @@ The Reviews page is the shared queue across all developers: deploys awaiting app
 
 `POST /mcp` (Streamable HTTP) exposes da_boss to other agents — an agent in one Claude session can spawn, steer, review, and deploy through it:
 
-`create_agent`, `get_agent`, `list_agents`, `start_agent`, `pause_agent`, `resume_agent`, `kill_agent`, `send_input`, `get_agent_events`, `resize_agent`, `list_reviewable_changes`, `request_review`, `get_verdict`, `run_checks`, `sync_main`, `deploy_branch`, `list_deploys`, `get_deploy_verdict`, `list_pipeline_runs`, `get_pipeline_run`, `list_pending_permissions`, `resolve_permission`
+`create_agent`, `get_agent`, `list_agents`, `start_agent`, `pause_agent`, `resume_agent`, `kill_agent`, `send_input`, `get_agent_events`, `resize_agent`, `list_reviewable_changes`, `request_review`, `get_verdict`, `run_checks`, `sync_main`, `deploy_branch`, `list_deploys`, `get_deploy_verdict`, `list_pipeline_runs`, `get_pipeline_run`, `attach_pipeline_runs`, `list_pending_permissions`, `resolve_permission`
 
 Mint a scoped API token (`dbt_…`) in Settings; tokens are default-deny with scopes like `mcp`, `agent:create`, `review:create`, `review:read`.
 
