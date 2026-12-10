@@ -2,13 +2,15 @@ import { useState, useEffect, useCallback } from "react";
 import { Key, Copy, Check, Trash2, Plus } from "lucide-react";
 import { api, type ApiTokenSummary } from "../api";
 
-const ALL_SCOPES = ["mcp", "agent:create", "agent:read", "agent:control", "review:create", "review:read"] as const;
+const ALL_SCOPES = ["mcp", "agent:create", "agent:read", "agent:control", "review:create", "review:read", "secrets:read", "secrets:write"] as const;
+// Opt-in: a new token can't touch the secrets vault unless these are ticked.
+const DEFAULT_SCOPES = ALL_SCOPES.filter((s) => !s.startsWith("secrets:"));
 
 export function TokensPanel() {
   const [tokens, setTokens] = useState<ApiTokenSummary[]>([]);
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");
-  const [scopes, setScopes] = useState<Set<string>>(new Set(ALL_SCOPES));
+  const [scopes, setScopes] = useState<Set<string>>(new Set(DEFAULT_SCOPES));
   // Limit which repos the token may start deploys on (off = not limited).
   const [limitDeploys, setLimitDeploys] = useState(true);
   const [deployRepos, setDeployRepos] = useState("");

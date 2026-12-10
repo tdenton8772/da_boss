@@ -171,9 +171,11 @@ The Reviews page is the shared queue across all developers: deploys awaiting app
 
 `POST /mcp` (Streamable HTTP) exposes da_boss to other agents — an agent in one Claude session can spawn, steer, review, and deploy through it:
 
-`create_agent`, `get_agent`, `list_agents`, `start_agent`, `pause_agent`, `resume_agent`, `kill_agent`, `send_input`, `get_agent_events`, `resize_agent`, `list_reviewable_changes`, `request_review`, `get_verdict`, `run_checks`, `sync_main`, `deploy_branch`, `get_deploy_policy`, `list_deploys`, `get_deploy_verdict`, `list_pipeline_runs`, `get_pipeline_run`, `attach_pipeline_runs`, `list_pending_permissions`, `resolve_permission`
+`create_agent`, `get_agent`, `list_agents`, `start_agent`, `pause_agent`, `resume_agent`, `kill_agent`, `send_input`, `get_agent_events`, `resize_agent`, `list_reviewable_changes`, `request_review`, `get_verdict`, `run_checks`, `sync_main`, `deploy_branch`, `get_deploy_policy`, `list_deploys`, `get_deploy_verdict`, `list_pipeline_runs`, `get_pipeline_run`, `attach_pipeline_runs`, `list_pending_permissions`, `resolve_permission`, `list_secrets`, `check_pipeline_secrets`, `set_secret`, `delete_secret`
 
 Mint a scoped API token (`dbt_…`) in Settings; tokens are default-deny with scopes like `mcp`, `agent:create`, `review:create`, `review:read`.
+
+**Secrets over MCP.** `list_secrets`, `check_pipeline_secrets`, `set_secret` and `delete_secret` manage the caller's own vault (the named secrets a phase's `requires:` asks for). They need their own scopes, `secrets:read` (names and the `requires:` check) and `secrets:write` (set and delete), which a new token doesn't get unless you tick them. No tool returns a value, and every set and delete is in the audit log (who, which name, where the value came from), never the value. To set a value without it passing through the calling agent's context, put it in a Kubernetes Secret in da_boss's namespace, label that Secret `daboss.io/secret-import=allow`, grant da_boss `get` on it, and call `set_secret` with `from_k8s_secret: {secret, key}`. da_boss's own app Secret is never importable. A run reads the vault of the user it runs as. A phase whose required secret is missing doesn't start: its launch fails with `Missing required secret '<name>'` before any run or pod is created.
 
 ## Configuration
 

@@ -799,6 +799,44 @@ export async function pipelineRunPodExists(runId: string): Promise<boolean> {
   }
 }
 
+/** The label a Kubernetes Secret in da_boss's namespace must carry before a vault
+ *  secret may be set from one of its keys (importSecretKey). */
+export const SECRET_IMPORT_LABEL = "daboss.io/secret-import";
+
+export class SecretImportError extends Error {}
+
+/** One key of a Kubernetes Secret in da_boss's own namespace, decoded: the way to set
+ *  a vault secret without its value passing through the caller. The Secret must be
+ *  labelled SECRET_IMPORT_LABEL=allow, so an import reaches only what an operator
+ *  marked for it, never the pods' own credential Secrets. da_boss's app Secret is
+ *  refused whatever its labels (it holds the vault key itself). The boss also needs
+ *  RBAC `get` on the Secret (grant it by resourceNames). Throws SecretImportError
+ *  with a reason that never contains the value. */
+export async function importSecretKey(secretName: string, key: string): Promise<string> {
+  if (!/^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$/.test(secretName)) throw new SecretImportError(`'${secretName}' is not a valid Secret name.`);
+  if (secretName === APP_SECRET) throw new SecretImportError(`'${secretName}' is da_boss's own Secret and can't be imported.`);
+  let secret: k8s.V1Secret;
+  try {
+    secret = await api().readNamespacedSecret({ name: secretName, namespace: NAMESPACE });
+  } catch (err: unknown) {
+    const e = err as { code?: number; statusCode?: number };
+    const code = e.code ?? e.statusCode;
+    if (code === 404) throw new SecretImportError(`No Secret '${secretName}' in namespace '${NAMESPACE}'.`);
+    if (code === 403) throw new SecretImportError(`da_boss may not read Secret '${secretName}' in '${NAMESPACE}': grant its service account 'get' on it (by resourceNames).`);
+    throw new SecretImportError(`Could not read Secret '${secretName}': ${code ? `HTTP ${code}` : "cluster unreachable"}.`);
+  }
+  if (secret.metadata?.labels?.[SECRET_IMPORT_LABEL] !== "allow") {
+    throw new SecretImportError(`Secret '${secretName}' is not labelled ${SECRET_IMPORT_LABEL}=allow, so it can't be imported.`);
+  }
+  const b64 = secret.data?.[key];
+  if (b64 === undefined) {
+    throw new SecretImportError(`Secret '${secretName}' has no key '${key}'. Keys: ${Object.keys(secret.data ?? {}).join(", ") || "(none)"}.`);
+  }
+  const value = Buffer.from(b64, "base64").toString("utf8");
+  if (!value) throw new SecretImportError(`Key '${key}' of Secret '${secretName}' is empty.`);
+  return value;
+}
+
 async function deleteNamespacedSecretSafe(name: string): Promise<void> {
   try {
     await api().deleteNamespacedSecret({ name, namespace: NAMESPACE });

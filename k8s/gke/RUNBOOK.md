@@ -92,6 +92,23 @@ kubectl -n daboss create secret generic daboss-app \
 ```
 (Later: move both to External Secrets Operator / Secret Manager.)
 
+### Pipeline secrets without pasting them
+
+A phase's `requires:` secrets live in the vault of the user a run runs as. An operator
+can set one over MCP (`set_secret`, token scope `secrets:write`) from a key of a
+Kubernetes Secret, so the value never passes through an agent's context. Only Secrets
+labelled for it are importable, and da_boss's own app Secret never is:
+```bash
+kubectl -n daboss create secret generic <pipeline-creds> --from-file=<key>=<path-to-value>
+kubectl -n daboss label secret <pipeline-creds> daboss.io/secret-import=allow
+```
+Grant the boss's service account `get` on that Secret by `resourceNames` (a Role rule
+`{apiGroups: [""], resources: ["secrets"], verbs: ["get"], resourceNames: ["<pipeline-creds>"]}`),
+then call `set_secret` with `{name: "<NAME>", from_k8s_secret: {secret: "<pipeline-creds>", key: "<key>"}}`.
+The vault keeps its own encrypted copy: delete the Kubernetes Secret afterwards if you
+don't want the value in two places. `check_pipeline_secrets` lists what a repo's phases
+require and which are missing.
+
 ## 5. Postgres (skip its inline Secret — created above)
 ```bash
 kubectl apply -f k8s/gke/10-postgres.yaml    # will say daboss-postgres unchanged

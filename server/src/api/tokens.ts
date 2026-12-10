@@ -37,7 +37,9 @@ const TOKEN_ROUTES: Array<{ method: string; re: RegExp; scope: string }> = [
   { method: "GET", re: /^\/api\/pipeline\/runs\/[^/]+$/, scope: "review:read" },
 ];
 
-export const KNOWN_SCOPES = ["agent:create", "agent:read", "agent:control", "review:create", "review:read", "mcp", "*"] as const;
+// secrets:read = list vault secret NAMES and check a pipeline's `requires:` (never a
+// value); secrets:write = set and delete them. MCP-only (no REST route takes a token).
+export const KNOWN_SCOPES = ["agent:create", "agent:read", "agent:control", "review:create", "review:read", "secrets:read", "secrets:write", "mcp", "*"] as const;
 
 export function tokenRouteAllowed(method: string, path: string, scopes: string[]): boolean {
   const match = TOKEN_ROUTES.find((r) => r.method === method && r.re.test(path));

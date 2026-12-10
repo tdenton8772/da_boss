@@ -674,6 +674,17 @@ const migrations: Migration[] = [
     `,
   },
   {
+    version: 38,
+    name: "user_secrets_created_source",
+    // When a vault secret was first set, and where its value came from ("value", or
+    // "k8s:<secret>/<key>" for one imported from a Kubernetes Secret). Never the
+    // value. Rows from before this migration keep created_at NULL (unknown).
+    up: `
+      ALTER TABLE user_secrets ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
+      ALTER TABLE user_secrets ADD COLUMN IF NOT EXISTS source TEXT;
+    `,
+  },
+  {
     version: 39,
     name: "deploy_approval",
     // Per-repo deploy approval, set by an admin in da_boss (never in the repo, where
