@@ -12,7 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 // An agent's pod can't reach the da_boss API, so a failed run's log reaches it as an
-// attached file (/work/uploads), through create_agent attach_runs or attach_pipeline_runs.
+// attached file (/work/.daboss/uploads), through create_agent attach_runs or attach_pipeline_runs.
 
 function startApp(): Promise<{ server: Server; port: number }> {
   const manager = new AgentManager(new EventEmitter());
@@ -74,7 +74,7 @@ describe("attaching run logs to agents", () => {
       name: "fix test-api", prompt: "fix the failing gate", branch_type: "fix",
       attach_runs: ["https://daboss.example/api/pipeline/runs/run_a"],
     } }));
-    expect(res.attached_files).toEqual(["/work/uploads/pipeline-run-test-api-run_a.log"]);
+    expect(res.attached_files).toEqual(["/work/.daboss/uploads/pipeline-run-test-api-run_a.log"]);
     const files = await queries.listAgentFiles(res.agent_id);
     expect(files.map((f) => f.name)).toEqual(["pipeline-run-test-api-run_a.log"]);
     const f = (await queries.getAgentFile(files[0].id, res.agent_id))!;
@@ -116,7 +116,7 @@ describe("attaching run logs to agents", () => {
     const { agent_id } = body(await client.callTool({ name: "create_agent", arguments: { name: "x", prompt: "y" } }));
 
     const r = body(await client.callTool({ name: "attach_pipeline_runs", arguments: { agent_id, run_ids: ["run_a", "run_b"] } }));
-    expect(r.attached_files).toEqual(["/work/uploads/pipeline-run-test-api-run_a.log", "/work/uploads/pipeline-run-test-browser-run_b.log"]);
+    expect(r.attached_files).toEqual(["/work/.daboss/uploads/pipeline-run-test-api-run_a.log", "/work/.daboss/uploads/pipeline-run-test-browser-run_b.log"]);
     expect(r.note).toContain("resume_agent or send_input");
     // again: no duplicate files
     await client.callTool({ name: "attach_pipeline_runs", arguments: { agent_id, run_ids: ["run_a"] } });

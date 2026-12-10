@@ -5,7 +5,7 @@ import { api } from "../api";
 /**
  * Attaching files (screenshots, example inputs, docs) to an agent — shared by the
  * create form and the message box. Files are held locally until the agent exists /
- * the message is sent, then uploaded; the worker puts them in /work/uploads and
+ * the message is sent, then uploaded; the worker puts them in /work/.daboss/uploads and
  * names them in the agent's prompt on its next turn.
  */
 

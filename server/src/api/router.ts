@@ -622,14 +622,14 @@ export function createRouter(manager: AgentManager): Router {
   });
 
   // Upload a file for the agent (screenshot, doc, etc.). Stored in PG; the worker
-  // writes it into /work/uploads on the agent's next dispatch so the agent can read
+  // writes it into /work/.daboss/uploads on the agent's next dispatch so the agent can read
   // it — restoring the "hand a file to the agent" flow that worked when running local.
   router.post("/api/agents/:id/files", async (req, res) => {
     const agent = await queries.getAgent(req.params.id);
     if (!agent) { res.status(404).json({ error: "Agent not found" }); return; }
     const requested = String(req.query.name || "").replace(/[/\\]/g, "_").trim();
     if (!requested) { res.status(400).json({ error: "name query param required" }); return; }
-    // Unique per agent: files land in one directory (/work/uploads), and every
+    // Unique per agent: files land in one directory (/work/.daboss/uploads), and every
     // pasted screenshot is called image.png — a repeat name gets -2, -3, …
     const name = uniqueName(requested, new Set((await queries.listAgentFiles(agent.id)).map((f) => f.name)));
     const chunks: Buffer[] = [];
@@ -644,7 +644,7 @@ export function createRouter(manager: AgentManager): Router {
     if (!bytes.length) { res.status(400).json({ error: "empty file" }); return; }
     const id = `af_${nanoid(10)}`;
     await queries.insertAgentFile({ id, agent_id: agent.id, name, mime: (req.headers["content-type"] as string) || null, size: bytes.length, bytes });
-    await queries.insertAgentEvent(agent.id, "message", { role: "system", content: `📎 **${actorOf(req)}** uploaded \`${name}\` (${Math.max(1, Math.round(bytes.length / 1024))} KB) — the agent reads it at \`/work/uploads/${name}\` on its next turn.` });
+    await queries.insertAgentEvent(agent.id, "message", { role: "system", content: `📎 **${actorOf(req)}** uploaded \`${name}\` (${Math.max(1, Math.round(bytes.length / 1024))} KB) — the agent reads it at \`/work/.daboss/uploads/${name}\` on its next turn.` });
     res.status(201).json({ id, name, size: bytes.length });
   });
 
@@ -653,7 +653,7 @@ export function createRouter(manager: AgentManager): Router {
   });
 
   // Download an uploaded file — how someone working on the change locally (no agent
-  // pod to receive /work/uploads) gets the screenshots/docs attached to it.
+  // pod to receive /work/.daboss/uploads) gets the screenshots/docs attached to it.
   router.get("/api/agents/:id/files/:fileId/content", async (req, res) => {
     const f = await queries.getAgentFile(req.params.fileId, req.params.id);
     if (!f) { res.status(404).json({ error: "File not found" }); return; }

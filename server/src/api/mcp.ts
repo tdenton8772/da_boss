@@ -152,7 +152,7 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser, ip: string
         "Create and START a da_boss agent to do a task (make a change, fix a bug, write a test, etc.). It runs in its own isolated pod on YOUR principal's Claude + git credentials, on its own branch, and da_boss opens a PR when it pushes. " +
         "Pass `adopt` to have the agent work ON an existing branch or open PR instead of cutting a new branch (its commits land on that branch/PR). " +
         "To hand an already-finished branch to da_boss for gates + review WITHOUT an agent run, use adopt_change instead. " +
-        "Pass `attach_runs` (pipeline run ids, e.g. the failed gate it should fix) to give the agent those runs' logs: its pod can't reach the da_boss API, so this is how it reads them (as files in /work/uploads, named in its first prompt). " +
+        "Pass `attach_runs` (pipeline run ids, e.g. the failed gate it should fix) to give the agent those runs' logs: its pod can't reach the da_boss API, so this is how it reads them (as files in /work/.daboss/uploads, named in its first prompt). " +
         "Returns the agent id — track it with list_agents / get_agent. Requires the 'agent:create' scope (and 'review:read' with attach_runs).",
       inputSchema: {
         name: z.string().describe("Short name for the task (used in the branch name when not adopting)"),
@@ -207,7 +207,7 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser, ip: string
         await manager.startAgent(agent.id);
         return asText({
           agent_id: agent.id, state: "pending", branch: agent.branch,
-          ...(attached.length ? { attached_files: attached.map((n) => `/work/uploads/${n}`) } : {}),
+          ...(attached.length ? { attached_files: attached.map((n) => `/work/.daboss/uploads/${n}`) } : {}),
           ...(adopted ? { adopted_ref: adopted.adoptedRef, pr_number: agent.pr_number ?? null } : {}),
         });
       } catch (err) {
@@ -509,7 +509,7 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser, ip: string
     "attach_pipeline_runs",
     {
       description:
-        "Give an existing agent the logs of pipeline runs (e.g. the failed gate it is fixing) as files in its /work/uploads — its pod can't reach the da_boss API, so this is how it reads a run's log. " +
+        "Give an existing agent the logs of pipeline runs (e.g. the failed gate it is fixing) as files in its /work/.daboss/uploads — its pod can't reach the da_boss API, so this is how it reads a run's log. " +
         "The agent gets them, named in its prompt, on its next turn: a running agent after its current turn, a stopped one when resumed or sent input. " +
         `Up to ${MAX_ATTACHED_RUNS} runs; each must have finished. Requires 'agent:control' and 'review:read'.`,
       inputSchema: {
@@ -523,7 +523,7 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser, ip: string
       if (!agent) return asError(`No agent '${agent_id}'.`);
       try {
         const names = await attachRunLogs(agent.id, await loadAttachableRuns(run_ids), principal.email ?? principal.userId);
-        return asText({ agent_id: agent.id, state: agent.state, attached_files: names.map((n) => `/work/uploads/${n}`),
+        return asText({ agent_id: agent.id, state: agent.state, attached_files: names.map((n) => `/work/.daboss/uploads/${n}`),
           note: ["running", "waiting_permission", "waiting_input"].includes(agent.state) ? "The agent gets them on its next turn." : "The agent gets them when it next runs (resume_agent or send_input)." });
       } catch (err) {
         return asError(err instanceof Error ? err.message : String(err));
