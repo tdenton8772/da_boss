@@ -31,6 +31,7 @@ import { handleCreateToken, handleListTokens, handleRevokeToken } from "./tokens
 import { requireMcpAuth, mcpHandler } from "./mcp.js";
 import { getConfiguredPresets } from "../agent/sizing.js";
 import { getCipher } from "../crypto/cipher.js";
+import { setUserSecret, deleteUserSecretAudited, SecretError } from "../secrets/vault.js";
 import { config } from "../config.js";
 import { AGENT_TEMPLATES } from "../agent/templates.js";
 import {
@@ -1117,13 +1118,16 @@ export function createRouter(manager: AgentManager): Router {
   router.put("/api/me/secrets/:name", async (req, res) => {
     const value = (req.body as { value?: string })?.value;
     if (!value) { res.status(400).json({ error: "value is required" }); return; }
-    if (!/^[a-zA-Z0-9._-]{1,64}$/.test(req.params.name)) { res.status(400).json({ error: "invalid secret name" }); return; }
-    const blob = await getCipher().encrypt(String(value));
-    await queries.upsertUserSecret(req.user!.userId, req.params.name, blob);
+    try {
+      await setUserSecret(req.user!.userId, req.params.name, String(value), "value", req.ip || null);
+    } catch (err) {
+      if (err instanceof SecretError) { res.status(400).json({ error: err.message }); return; }
+      throw err;
+    }
     res.json({ ok: true });
   });
   router.delete("/api/me/secrets/:name", async (req, res) => {
-    await queries.deleteUserSecret(req.user!.userId, req.params.name);
+    await deleteUserSecretAudited(req.user!.userId, req.params.name, req.ip || null);
     res.json({ ok: true });
   });
 

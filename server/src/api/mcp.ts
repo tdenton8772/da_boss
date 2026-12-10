@@ -27,6 +27,8 @@ import {
 import { handbackChange } from "../dev/handback.js";
 import { resolveAdoptRef, userGitToken, ensureAdoptedPrNumber, AdoptError, type ResolvedAdoptRef } from "../forge/adopt.js";
 import type { AgentRecord } from "../types/agent.js";
+import { setUserSecret, deleteUserSecretAudited, checkSecretRequirements, SecretError, SECRET_NAME_RE, type SecretRequirements } from "../secrets/vault.js";
+import { importSecretKey, SecretImportError, SECRET_IMPORT_LABEL } from "../agent/pod-dispatcher.js";
 
 /** Gate /mcp on a Bearer token with the `mcp` scope. Token-only (no sessions). */
 export function requireMcpAuth(req: Request, res: Response, next: NextFunction): void {
@@ -96,7 +98,7 @@ export function logExcerpt(log: string, tail: number): {
   return { total_lines: lines.length, tail: lines.slice(start).join("\n"), truncated: start > 0, failure_lines };
 }
 
-function buildMcpServer(manager: AgentManager, principal: AuthedUser): McpServer {
+function buildMcpServer(manager: AgentManager, principal: AuthedUser, ip: string | null = null): McpServer {
   const server = new McpServer({ name: "da_boss-review", version: "1.0.0" });
   const devError = (err: unknown) =>
     asError(err instanceof DevEnvError || err instanceof Error ? err.message : (err as { message?: string })?.message || String(err));
@@ -726,6 +728,116 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser): McpServer
     }
   );
 
+  // ── Secrets vault: names, never values ─────────────────────────────────
+  // The caller's own vault (secrets are per user; a pipeline run reads the vault of
+  // the user it runs as). secrets:read lists names and checks `requires:`;
+  // secrets:write sets and deletes. Every set/delete is in the audit log (who, which
+  // name, where the value came from), never the value.
+  const secretError = (err: unknown) =>
+    asError(err instanceof SecretError || err instanceof SecretImportError || err instanceof AdoptError || err instanceof Error
+      ? err.message : (err as { message?: string })?.message || String(err));
+  /** At most this many repos are scanned for `requires:` when list_secrets is given none. */
+  const SECRET_SCAN_REPOS = 20;
+
+  server.registerTool(
+    "list_secrets",
+    {
+      description:
+        "List the NAMES of your vault secrets (never values) with when each was first set (null = before that was recorded), last set, and its source ('value' or 'k8s:<secret>/<key>'), plus required_by: the pipeline phases whose `requires:` name it. " +
+        "required_by covers repo_url (at ref, default main) when given, else the repos da_boss watches (up to 20; ones your git credential can't read are skipped). Also lists required names you don't have (missing). Requires the 'secrets:read' scope.",
+      inputSchema: {
+        repo_url: z.string().optional().describe("Only check this repo's pipeline file for required_by"),
+        ref: z.string().optional().describe("Ref of the pipeline file to read (default main)"),
+      },
+    },
+    async ({ repo_url, ref }) => {
+      const deny = denyIfMissing(principal, "secrets:read"); if (deny) return deny;
+      try {
+        const secrets = await queries.listUserSecrets(principal.userId);
+        const checks: SecretRequirements[] = [];
+        const skipped: string[] = [];
+        if (repo_url) {
+          checks.push(await checkSecretRequirements(principal.userId, repo_url, ref, await userGitToken(principal.userId)));
+        } else {
+          const token = await userGitToken(principal.userId).catch(() => null);
+          const repos = token ? (await queries.getWatchedRepos([])).slice(0, SECRET_SCAN_REPOS) : [];
+          for (const r of repos) {
+            try { checks.push(await checkSecretRequirements(principal.userId, r.repo_url, ref, token!)); }
+            catch { skipped.push(r.repo_url); }
+          }
+        }
+        const requiredBy = (name: string) => checks.flatMap((c) =>
+          c.phases.filter((p) => p.requires.includes(name)).map((p) => ({ repo_url: c.repo_url, ref: c.ref, phase: p.phase })));
+        return asText({
+          secrets: secrets.map((s) => ({ name: s.name, created_at: s.created_at, updated_at: s.updated_at, source: s.source, required_by: requiredBy(s.name) })),
+          missing: checks.flatMap((c) => c.missing.map((name) => ({ name, repo_url: c.repo_url, ref: c.ref, phases: c.phases.filter((p) => p.missing.includes(name)).map((p) => p.phase) }))),
+          ...(skipped.length ? { repos_skipped: skipped } : {}),
+        });
+      } catch (err) { return secretError(err); }
+    }
+  );
+
+  server.registerTool(
+    "check_pipeline_secrets",
+    {
+      description:
+        "For a repo's .daboss/pipeline.yaml at ref (default main): each phase's `requires:` and which of those secrets your vault lacks, whose vault main-watch's runs of this repo read (main_watch_runs_as), and how a missing secret behaves. " +
+        "A phase whose required secret is missing does not start: its launch fails with \"Missing required secret '<name>'\" before any run or pod is created. Names only, never values. Requires the 'secrets:read' scope.",
+      inputSchema: {
+        repo_url: z.string().describe("Repository URL"),
+        ref: z.string().optional().describe("Ref of the pipeline file to check (default main, the ref secrets are granted from)"),
+      },
+    },
+    async ({ repo_url, ref }) => {
+      const deny = denyIfMissing(principal, "secrets:read"); if (deny) return deny;
+      try {
+        return asText(await checkSecretRequirements(principal.userId, repo_url, ref, await userGitToken(principal.userId)));
+      } catch (err) { return secretError(err); }
+    }
+  );
+
+  server.registerTool(
+    "set_secret",
+    {
+      description:
+        "Create or replace a secret in your vault (pipelines read it through `requires:`, as env var <NAME>). Give exactly one source: " +
+        `from_k8s_secret {secret, key} reads one key of a Kubernetes Secret in da_boss's namespace, so the value never passes through this conversation (the Secret must be labelled ${SECRET_IMPORT_LABEL}=allow, and da_boss needs RBAC 'get' on it) — prefer this; ` +
+        "or value, the plaintext (it passes through the caller's context). The value is never returned or logged; the set is audited (who, name, source). Requires the 'secrets:write' scope.",
+      inputSchema: {
+        name: z.string().describe("Secret name: 1-64 of letters, digits, '.', '_' and '-'"),
+        from_k8s_secret: z.object({
+          secret: z.string().describe("Kubernetes Secret name in da_boss's namespace"),
+          key: z.string().describe("Key within that Secret"),
+        }).optional(),
+        value: z.string().optional().describe("The plaintext value (prefer from_k8s_secret)"),
+      },
+    },
+    async ({ name, from_k8s_secret, value }) => {
+      const deny = denyIfMissing(principal, "secrets:write"); if (deny) return deny;
+      if ((from_k8s_secret ? 1 : 0) + (value !== undefined ? 1 : 0) !== 1) return asError("Give exactly one of from_k8s_secret or value.");
+      if (!SECRET_NAME_RE.test(name)) return asError("Invalid secret name: use 1-64 of letters, digits, '.', '_' and '-'.");
+      try {
+        const v = from_k8s_secret ? await importSecretKey(from_k8s_secret.secret, from_k8s_secret.key) : value!;
+        const source = from_k8s_secret ? `k8s:${from_k8s_secret.secret}/${from_k8s_secret.key}` : "value";
+        const { replaced } = await setUserSecret(principal.userId, name, v, source, ip);
+        return asText({ name, source, replaced });
+      } catch (err) { return secretError(err); }
+    }
+  );
+
+  server.registerTool(
+    "delete_secret",
+    {
+      description: "Delete a secret from your vault (audited). A phase that requires it will then fail to start. Requires the 'secrets:write' scope.",
+      inputSchema: { name: z.string().describe("Secret name") },
+    },
+    async ({ name }) => {
+      const deny = denyIfMissing(principal, "secrets:write"); if (deny) return deny;
+      const deleted = await deleteUserSecretAudited(principal.userId, name, ip);
+      return deleted ? asText({ name, deleted: true }) : asError(`You have no secret '${name}'.`);
+    }
+  );
+
   server.registerTool(
     "list_pipeline_runs",
     {
@@ -792,7 +904,7 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser): McpServer
 /** Express handler for POST /mcp — stateless Streamable HTTP. */
 export function mcpHandler(manager: AgentManager) {
   return async (req: Request, res: Response): Promise<void> => {
-    const server = buildMcpServer(manager, req.user!);
+    const server = buildMcpServer(manager, req.user!, req.ip || null);
     // Stateless + plain-JSON responses (no SSE): our tools are request/response
     // with no server-initiated stream, so JSON works — and it rides through the
     // existing `/daboss/` nginx proxy (which does NOT set proxy_buffering off,
