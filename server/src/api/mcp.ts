@@ -14,6 +14,7 @@ import type { AuthedUser } from "../types/auth.js";
 import * as queries from "../db/queries.js";
 import { dispatchReviewAgent } from "../pipeline/review-agent.js";
 import { deployAgentBranch } from "../pipeline/deploy-agent.js";
+import { getDeployApproval, tokenMayDeploy, repoKey } from "../pipeline/approval.js";
 import { syncMainIntoBranch } from "../forge/sync-branch.js";
 import { runTestPhasesForAgent } from "../pipeline/service.js";
 import { watchedShaOfRun } from "../pipeline/main-watch.js";
@@ -302,14 +303,18 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser, ip: string
     "deploy_branch",
     {
       description:
-        "Deploy an agent's CURRENT branch to staging WITHOUT merging — bypasses the main-only gate so a human can see the build before the PR merges. Ships the branch to the SHARED staging env (replacing what's there until main is redeployed). Returns the deploy run id + the deploy-manager agent id (poll get_agent_events on it to watch progress). Requires the repo to define an agent-managed `deploy` phase.",
+        "Deploy an agent's CURRENT branch to staging WITHOUT merging — bypasses the main-only gate so a human can see the build before the PR merges. Ships the branch to the SHARED staging env (replacing what's there until main is redeployed). Returns the deploy run id + the deploy-manager agent id (poll get_agent_events on it to watch progress). Requires the repo to define an agent-managed `deploy` phase. Refused on a repo whose deploy approval (set by a da_boss admin) is 'required' (the default), or whose deploy phase has gate: human: those need a person's click. A token minted with deploy repos may deploy only to those.",
       inputSchema: { agent_id: z.string().describe("The agent whose branch to deploy to staging") },
     },
     async ({ agent_id }) => {
       const deny = denyIfMissing(principal, "agent:control"); if (deny) return deny;
       const agent = await queries.getAgent(agent_id);
       if (!agent) return asError(`No agent ${agent_id}`);
+      if (agent.repo_url && !tokenMayDeploy(principal.deployRepos, agent.repo_url)) {
+        return asError(`This token may not start deploys on ${agent.repo_url}: it is limited to ${principal.deployRepos!.length ? principal.deployRepos!.join(", ") : "no repos"}. Mint a token with the repo in its deploy repos.`);
+      }
       try {
+        // No approvedBy: a token is not a person, so a deploy that needs one is refused.
         const { runId, agentId } = await deployAgentBranch(manager, agent);
         if (agentId) await queries.insertAgentEvent(agent_id, "message", { role: "system", content: `🌿 Deploying this branch to staging (bypassing main) — [watch it](/agent/${agentId}).` }).catch(() => {});
         return asText({ run_id: runId, deploy_agent_id: agentId ?? null, note: "Branch deploying to staging; watch the deploy agent for progress." });
@@ -681,6 +686,24 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser, ip: string
       if (!reviews.length) return asText("No review found for this agent. Call request_review first.");
       const r = reviews[0];
       return asText({ status: r.status, recommendation: r.recommendation, rationale: r.rationale, review_agent_id: r.review_agent_id, requested_by: r.requested_by });
+    }
+  );
+
+  server.registerTool(
+    "get_deploy_policy",
+    {
+      description:
+        "What a repo may do without a person, as a da_boss admin set it (never the repo's own file): deploy_approval 'required' (the default for every repo: every phase but its tests waits for a person's approval, on_push phases don't run, and no token can start a deploy) or 'not_required' (a phase's own gate: decides, on_push phases run when main moves). Also whether THIS token may start deploys on the repo. Read-only: only an admin in the da_boss UI changes it.",
+      inputSchema: { repo_url: z.string().describe("The repository URL") },
+    },
+    async ({ repo_url }) => {
+      const deny = denyIfMissing(principal, "review:read"); if (deny) return deny;
+      const approval = await getDeployApproval(repo_url);
+      return asText({
+        repo: repoKey(repo_url), deploy_approval: approval,
+        this_token_may_deploy: approval === "not_required" && tokenMayDeploy(principal.deployRepos, repo_url),
+        token_deploy_repos: principal.deployRepos ?? "not limited",
+      });
     }
   );
 

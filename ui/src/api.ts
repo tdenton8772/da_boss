@@ -196,11 +196,21 @@ export const api = {
 
   // API tokens (headless auth for the MCP surface)
   listTokens: () => request<ApiTokenSummary[]>("/tokens"),
-  createToken: (name: string, scopes: string[]) =>
-    request<{ id: string; name: string; scopes: string; token: string }>("/tokens", {
+  createToken: (name: string, scopes: string[], deployRepos?: string[] | null) =>
+    request<{ id: string; name: string; scopes: string; deploy_repos: string[] | null; token: string }>("/tokens", {
       method: "POST",
-      body: JSON.stringify({ name, scopes }),
+      body: JSON.stringify({ name, scopes, ...(deployRepos ? { deploy_repos: deployRepos } : {}) }),
     }),
+
+  // Deploy approval per repo (admin sets it; anyone signed in can read it)
+  listRepoPolicies: () => request<{ default: DeployApproval; repos: RepoPolicy[] }>("/repo-policies"),
+  setRepoPolicy: (repo_url: string, deploy_approval: DeployApproval) =>
+    request<{ repo_key: string; previous: DeployApproval; deploy_approval: DeployApproval }>("/admin/repo-policies", {
+      method: "PUT",
+      body: JSON.stringify({ repo_url, deploy_approval }),
+    }),
+  clearRepoPolicy: (repo_url: string) =>
+    request<{ ok: boolean }>("/admin/repo-policies", { method: "DELETE", body: JSON.stringify({ repo_url }) }),
   revokeToken: (id: string) => request<{ ok: boolean }>(`/tokens/${id}`, { method: "DELETE" }),
 
   // Dev environments (server/src/dev): a repo-declared pod running a change's branch
@@ -479,10 +489,22 @@ export interface SizePreset {
   limits: { memory: string; "ephemeral-storage": string };
 }
 
+export type DeployApproval = "required" | "not_required";
+
+export interface RepoPolicy {
+  repo_key: string;
+  repo_url: string;
+  deploy_approval: DeployApproval;
+  updated_by: string | null;
+  updated_at: string;
+}
+
 export interface ApiTokenSummary {
   id: string;
   name: string | null;
   scopes: string;
+  /** Comma list of repos the token may start deploys on; null = not limited. */
+  deploy_repos: string | null;
   created_at: string;
   last_used_at: string | null;
   revoked_at: string | null;

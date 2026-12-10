@@ -11,6 +11,7 @@ import { deleteAgentRemoteBranch, launchStateCleanupPod, launchPipelineRunner } 
 import { parsePipeline, pipelineWarnings } from "../pipeline/config.js";
 import * as pipelineService from "../pipeline/service.js";
 import { maybeProposeDeploy } from "../pipeline/completion.js";
+import { setDeployApproval, clearDeployApproval, RepoPolicyError, DEFAULT_DEPLOY_APPROVAL } from "../pipeline/approval.js";
 import { dispatchDeployAgent, deployAgentBranch, runsAsAgent } from "../pipeline/deploy-agent.js";
 import { dispatchReviewAgent } from "../pipeline/review-agent.js";
 import { mergePr, updateBranch, markReadyForReview } from "../forge/github.js";
@@ -117,6 +118,28 @@ export function createRouter(manager: AgentManager): Router {
     await queries.deleteAppSetting(DEFAULTS_SETTING);
     await queries.insertAuditLog(req.ip || null, "model_defaults.reset", "settings", DEFAULTS_SETTING, null, req.user?.userId);
     res.json({ ok: true, defaults: await getModelDefaults() });
+  });
+
+  // ── Deploy approval: what each repo may do without a person (pipeline/approval.ts).
+  // Admin only, audited. A repo with no row is 'required'. Reading it is open to any
+  // signed-in user (Settings shows it), so a person can see why a run waits.
+  router.get("/api/repo-policies", async (_req, res) => {
+    res.json({ default: DEFAULT_DEPLOY_APPROVAL, repos: await queries.listRepoPolicies() });
+  });
+  router.put("/api/admin/repo-policies", requireAdmin, async (req, res) => {
+    const { repo_url, deploy_approval } = (req.body ?? {}) as { repo_url?: string; deploy_approval?: string };
+    if (!repo_url || !deploy_approval) { res.status(400).json({ error: "repo_url and deploy_approval are required" }); return; }
+    try {
+      res.json(await setDeployApproval(repo_url, deploy_approval, { userId: req.user!.userId, email: req.user!.email }, req.ip || null));
+    } catch (err) {
+      if (err instanceof RepoPolicyError) { res.status(400).json({ error: err.message }); return; }
+      throw err;
+    }
+  });
+  router.delete("/api/admin/repo-policies", requireAdmin, async (req, res) => {
+    const repoUrl = String((req.body as { repo_url?: string } | undefined)?.repo_url ?? req.query.repo_url ?? "");
+    if (!repoUrl) { res.status(400).json({ error: "repo_url is required" }); return; }
+    res.json({ ok: await clearDeployApproval(repoUrl, { userId: req.user!.userId }, req.ip || null), deploy_approval: DEFAULT_DEPLOY_APPROVAL });
   });
 
   router.get("/api/admin/size-presets", requireAdmin, async (_req, res) => {
@@ -1168,9 +1191,13 @@ export function createRouter(manager: AgentManager): Router {
     if (!run) { res.status(404).json({ error: "Run not found" }); return; }
     if (run.status !== "pending_approval") { res.status(400).json({ error: `Run is '${run.status}', not awaiting approval (a review must complete first)` }); return; }
     if (!run.repo_url || !run.created_by_user_id) { res.status(400).json({ error: "Run missing repo/owner" }); return; }
+    // The approval is a person's: an API token never approves (tokens are default-deny on
+    // this route already; this keeps it so if the allow-list ever grows).
+    if (req.user?.via === "token") { res.status(403).json({ error: "A deploy is approved by a person signed in to da_boss, not with an API token." }); return; }
     try {
       const r = await pipelineService.resolvePhase(run.created_by_user_id, run.repo_url, run.git_ref || undefined, run.phase);
       const ip = req.ip || req.socket.remoteAddress || null;
+      await queries.setPipelineRunApprovedBy(run.id, actorOf(req));
       // Agent-managed phase → dispatch a deploy-manager agent (live trace + rollback)
       // instead of a plain pod. The approval IS the human gate; the agent executes.
       if (runsAsAgent(r.ph)) {
@@ -1182,7 +1209,7 @@ export function createRouter(manager: AgentManager): Router {
       }
       await queries.updatePipelineRun(run.id, { status: "pending" });
       await queries.insertAuditLog(ip, "pipeline.approve", "pipeline", run.id, `${run.phase} @ ${run.repo_url}`, req.user?.userId);
-      await pipelineService.launchResolved(run.id, run.repo_url, run.git_ref || undefined, r);
+      await pipelineService.launchResolved(run.id, run.repo_url, run.git_ref || undefined, r, undefined, { approvedBy: actorOf(req) });
       res.json({ ok: true, runId: run.id });
     } catch (err) {
       const e = err as { status?: number; message?: string };
@@ -1204,7 +1231,8 @@ export function createRouter(manager: AgentManager): Router {
     // instead; deploy the CHANGE agent whose branch you actually want shipped.
     if (await queries.isDeployAgent(agent.id)) { res.status(400).json({ error: "This is a deploy agent — you can't deploy it. Deploy the change agent whose branch you want shipped; send this agent feedback instead." }); return; }
     try {
-      const { runId, agentId } = await deployAgentBranch(manager, agent);
+      if (req.user?.via === "token") { res.status(403).json({ error: "A branch deploy from this route is a person's click; use the MCP deploy_branch tool with a token." }); return; }
+      const { runId, agentId } = await deployAgentBranch(manager, agent, { approvedBy: actorOf(req) });
       const ip = req.ip || req.socket.remoteAddress || null;
       if (agentId) {
         await queries.insertAgentEvent(agentId, "message", { role: "system", content: `🌿 **${actorOf(req)}** deployed BRANCH \`${agent.branch}\` to staging (bypassing the main gate) — running it now.` });

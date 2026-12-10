@@ -11,6 +11,9 @@ export function TokensPanel() {
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");
   const [scopes, setScopes] = useState<Set<string>>(new Set(DEFAULT_SCOPES));
+  // Limit which repos the token may start deploys on (off = not limited).
+  const [limitDeploys, setLimitDeploys] = useState(true);
+  const [deployRepos, setDeployRepos] = useState("");
   const [freshToken, setFreshToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
@@ -31,10 +34,12 @@ export function TokensPanel() {
     setError("");
     if (!scopes.size) { setError("Pick at least one scope."); return; }
     try {
-      const res = await api.createToken(name.trim() || "api token", [...scopes]);
+      const repos = deployRepos.split(/[\s,]+/).map((r) => r.trim()).filter(Boolean);
+      const res = await api.createToken(name.trim() || "api token", [...scopes], limitDeploys ? repos : null);
       setFreshToken(res.token);
       setCopied(false);
       setName("");
+      setDeployRepos("");
       setShowForm(false);
       refresh();
     } catch (e) {
@@ -107,6 +112,27 @@ export function TokensPanel() {
               </label>
             ))}
           </div>
+          <div className="space-y-2">
+            <label className="flex items-center gap-2 text-sm text-gray-300">
+              <input type="checkbox" checked={limitDeploys} onChange={() => setLimitDeploys((v) => !v)} className="rounded bg-gray-800 border-gray-700" />
+              Limit deploys to these repos
+            </label>
+            {limitDeploys && (
+              <>
+                <textarea
+                  value={deployRepos}
+                  onChange={(e) => setDeployRepos(e.target.value)}
+                  rows={2}
+                  placeholder="https://github.com/org/repo (one per line; empty = this token starts no deploys)"
+                  className="w-full bg-gray-800 border border-gray-700 rounded px-3 py-2 text-gray-100 text-sm placeholder-gray-500 focus:outline-none focus:border-blue-500 font-mono"
+                />
+                <p className="text-xs text-gray-500">
+                  The token can still open changes and request reviews on any repo. A repo whose deploy approval is
+                  <code className="text-gray-400 mx-1">required</code>never takes a deploy from a token, listed or not.
+                </p>
+              </>
+            )}
+          </div>
           {error && <p className="text-red-400 text-sm">{error}</p>}
           <div className="flex gap-2">
             <button onClick={create} className="bg-blue-600 hover:bg-blue-500 text-white rounded px-4 py-1.5 text-sm">Create</button>
@@ -127,6 +153,8 @@ export function TokensPanel() {
                 {t.revoked_at && <span className="ml-2 text-xs uppercase text-red-400 border border-red-800 rounded px-1">revoked</span>}
                 <div className="text-xs text-gray-500 mt-0.5">
                   <code>{t.scopes || "—"}</code>
+                  <span className="mx-2">·</span>
+                  {t.deploy_repos === null ? "deploys: any repo" : t.deploy_repos ? `deploys: ${t.deploy_repos.split(",").join(", ")}` : "deploys: none"}
                   <span className="mx-2">·</span>
                   {t.last_used_at ? `last used ${new Date(t.last_used_at).toLocaleDateString()}` : "never used"}
                 </div>

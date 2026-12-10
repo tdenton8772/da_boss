@@ -684,6 +684,26 @@ const migrations: Migration[] = [
       ALTER TABLE user_secrets ADD COLUMN IF NOT EXISTS source TEXT;
     `,
   },
+  {
+    version: 39,
+    name: "deploy_approval",
+    // Per-repo deploy approval, set by an admin in da_boss (never in the repo, where
+    // anyone who can push could lift it): a repo with no row needs a person's click
+    // for every phase but its tests (pipeline/approval.ts). approved_by: who let a
+    // gated run go (an `after:` phase rides on it). deploy_repos: an API token's
+    // repo allow-list for starting deploys (NULL = not limited, as before).
+    up: `
+      CREATE TABLE IF NOT EXISTS repo_policies (
+        repo_key        TEXT PRIMARY KEY,
+        repo_url        TEXT NOT NULL,
+        deploy_approval TEXT NOT NULL,
+        updated_by      TEXT,
+        updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS approved_by TEXT;
+      ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS deploy_repos TEXT;
+    `,
+  },
 ];
 
 export async function runMigrations(pool: pg.Pool): Promise<void> {

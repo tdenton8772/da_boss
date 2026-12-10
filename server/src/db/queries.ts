@@ -1158,6 +1158,8 @@ export interface PipelineRun {
   recommendation: string | null;
   land_on_pass: boolean;
   deploy_gate_run_id: string | null;
+  /** Who let this gated run go (a person's approval); null for a run nobody approved. */
+  approved_by?: string | null;
   created_at: string;
   completed_at: string | null;
 }
@@ -1361,6 +1363,8 @@ export interface ApiTokenRow {
   name: string | null;
   token_hash: string;
   scopes: string;
+  /** Comma list of repo keys this token may start deploys on; null = not limited. */
+  deploy_repos: string | null;
   created_at: string;
   last_used_at: string | null;
   revoked_at: string | null;
@@ -1372,11 +1376,12 @@ export async function createApiToken(t: {
   name?: string | null;
   token_hash: string;
   scopes?: string;
+  deploy_repos?: string | null;
 }): Promise<ApiTokenRow> {
   const id = t.id ?? `tok_${nanoid(10)}`;
   await getPool().query(
-    `INSERT INTO api_tokens (id, user_id, name, token_hash, scopes) VALUES ($1,$2,$3,$4,$5)`,
-    [id, t.user_id, t.name ?? null, t.token_hash, t.scopes ?? ""]
+    `INSERT INTO api_tokens (id, user_id, name, token_hash, scopes, deploy_repos) VALUES ($1,$2,$3,$4,$5,$6)`,
+    [id, t.user_id, t.name ?? null, t.token_hash, t.scopes ?? "", t.deploy_repos ?? null]
   );
   return (await getPool().query<ApiTokenRow>("SELECT * FROM api_tokens WHERE id = $1", [id])).rows[0];
 }
@@ -1406,7 +1411,7 @@ export async function revokeApiToken(id: string, userId: string): Promise<boolea
 /** Tokens for a user — WITHOUT the hash (never leaves the DB after creation). */
 export async function listApiTokensForUser(userId: string): Promise<Omit<ApiTokenRow, "token_hash">[]> {
   const res = await getPool().query<ApiTokenRow>(
-    "SELECT id, user_id, name, scopes, created_at, last_used_at, revoked_at FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC",
+    "SELECT id, user_id, name, scopes, deploy_repos, created_at, last_used_at, revoked_at FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC",
     [userId]
   );
   return res.rows;
@@ -1924,4 +1929,52 @@ export async function updateDevEnv(
   if (patch.stopped) sets.push("stopped_at = NOW()");
   vals.push(id);
   await getPool().query(`UPDATE dev_envs SET ${sets.join(", ")} WHERE id = $${vals.length}`, vals);
+}
+
+// ── repo policies (per-repo deploy approval; pipeline/approval.ts) ──────────
+export interface RepoPolicyRow {
+  repo_key: string;
+  repo_url: string;
+  deploy_approval: string;
+  updated_by: string | null;
+  updated_at: string;
+}
+
+export async function getRepoPolicy(repoKey: string): Promise<RepoPolicyRow | undefined> {
+  return (await getPool().query<RepoPolicyRow>("SELECT * FROM repo_policies WHERE repo_key = $1", [repoKey])).rows[0];
+}
+
+export async function listRepoPolicies(): Promise<RepoPolicyRow[]> {
+  return (await getPool().query<RepoPolicyRow>("SELECT * FROM repo_policies ORDER BY repo_key")).rows;
+}
+
+export async function upsertRepoPolicy(repoKey: string, repoUrl: string, deployApproval: string, updatedBy: string | null): Promise<void> {
+  await getPool().query(
+    `INSERT INTO repo_policies (repo_key, repo_url, deploy_approval, updated_by, updated_at) VALUES ($1,$2,$3,$4,now())
+     ON CONFLICT (repo_key) DO UPDATE SET repo_url = $2, deploy_approval = $3, updated_by = $4, updated_at = now()`,
+    [repoKey, repoUrl, deployApproval, updatedBy]
+  );
+}
+
+export async function deleteRepoPolicy(repoKey: string): Promise<boolean> {
+  return ((await getPool().query("DELETE FROM repo_policies WHERE repo_key = $1", [repoKey])).rowCount ?? 0) > 0;
+}
+
+/** Record who let a gated run go. */
+export async function setPipelineRunApprovedBy(id: string, approvedBy: string): Promise<void> {
+  await getPool().query("UPDATE pipeline_runs SET approved_by = $2 WHERE id = $1", [id, approvedBy]);
+}
+
+/** A run of `phase` on `repoUrl` that hasn't finished, other than `exceptIds`: one
+ *  push-triggered phase runs at a time per repo. */
+export async function getUnfinishedPhaseRun(repoUrl: string, phase: string, exceptIds: string[] = []): Promise<PipelineRun | undefined> {
+  const bare = repoUrl.replace(/\.git$/, "");
+  const res = await getPool().query<PipelineRun>(
+    `SELECT * FROM pipeline_runs
+      WHERE phase = $3 AND (repo_url = $1 OR repo_url = $2)
+        AND status IN ('pending','pending_review','pending_approval','running')
+      ORDER BY created_at DESC`,
+    [bare, `${bare}.git`, phase]
+  );
+  return res.rows.find((r) => !exceptIds.includes(r.id));
 }
