@@ -16,6 +16,7 @@ import { dispatchReviewAgent } from "../pipeline/review-agent.js";
 import { deployAgentBranch } from "../pipeline/deploy-agent.js";
 import { syncMainIntoBranch } from "../forge/sync-branch.js";
 import { runTestPhasesForAgent } from "../pipeline/service.js";
+import { loadAttachableRuns, attachRunLogs, MAX_ATTACHED_RUNS } from "../pipeline/run-attachment.js";
 import { resolveBearer } from "./tokens.js";
 import { checkAgentModelRequest, getModelCatalog, getModelDefaults, selectableModels, knownEffortLevels } from "../models.js";
 import { logger } from "../utils/logger.js";
@@ -109,7 +110,8 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser): McpServer
         "Create and START a da_boss agent to do a task (make a change, fix a bug, write a test, etc.). It runs in its own isolated pod on YOUR principal's Claude + git credentials, on its own branch, and da_boss opens a PR when it pushes. " +
         "Pass `adopt` to have the agent work ON an existing branch or open PR instead of cutting a new branch (its commits land on that branch/PR). " +
         "To hand an already-finished branch to da_boss for gates + review WITHOUT an agent run, use adopt_change instead. " +
-        "Returns the agent id — track it with list_agents / get_agent. Requires the 'agent:create' scope.",
+        "Pass `attach_runs` (pipeline run ids, e.g. the failed gate it should fix) to give the agent those runs' logs: its pod can't reach the da_boss API, so this is how it reads them (as files in /work/uploads, named in its first prompt). " +
+        "Returns the agent id — track it with list_agents / get_agent. Requires the 'agent:create' scope (and 'review:read' with attach_runs).",
       inputSchema: {
         name: z.string().describe("Short name for the task (used in the branch name when not adopting)"),
         prompt: z.string().describe("The full task instructions for the agent"),
@@ -122,14 +124,21 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser): McpServer
         max_budget_usd: z.number().optional().describe("Optional spend cap in USD."),
         size: z.enum(["s", "m", "l", "xl"]).optional().describe("Pod t-shirt size — s/m/l/xl. Omit to let the supervisor assess the task and size it."),
         toolchain: z.string().optional().describe("Toolchain flavor: a build target (stage name) in the repo's .daboss/agent.Dockerfile. Omit for the full default image."),
+        attach_runs: z.array(z.string()).max(MAX_ATTACHED_RUNS).optional().describe(`Pipeline run ids (run_…, or the daboss/<phase> status link) whose logs the agent gets as files — up to ${MAX_ATTACHED_RUNS}. Each must have finished.`),
       },
     },
     async (args) => {
-      const deny = denyIfMissing(principal, "agent:create"); if (deny) return deny;
+      const deny = denyIfMissing(principal, "agent:create")
+        ?? (args.attach_runs?.length ? denyIfMissing(principal, "review:read") : null);
+      if (deny) return deny;
       const repoUrl = args.repo_url ?? (await queries.getAppSetting("default_repo_url")) ?? undefined;
       if (!repoUrl) return asError("No repo_url given and no default repo configured. Pass repo_url.");
       const modelError = await checkAgentModelRequest(args.model, args.effort);
       if (modelError) return asError(modelError);
+      const actorName = principal.email ?? principal.userId;
+      let runsToAttach: queries.PipelineRun[] = [];
+      try { runsToAttach = args.attach_runs?.length ? await loadAttachableRuns(args.attach_runs) : []; }
+      catch (err) { return asError(`Couldn't attach the runs (no agent created): ${err instanceof Error ? err.message : String(err)}`); }
       try {
         const adopted = args.adopt?.trim() ? await resolveAdopt(repoUrl, args.adopt) : null;
         const repoRef = (adopted ? adoptFields(adopted, args.repo_ref).repo_ref : args.repo_ref)
@@ -152,9 +161,11 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser): McpServer
           principal.email?.split("@")[0] ?? null
         );
         if (adopted) agent = await recordAdoptedPr(agent, adopted);
+        const attached = runsToAttach.length ? await attachRunLogs(agent.id, runsToAttach, actorName) : [];
         await manager.startAgent(agent.id);
         return asText({
           agent_id: agent.id, state: "pending", branch: agent.branch,
+          ...(attached.length ? { attached_files: attached.map((n) => `/work/uploads/${n}`) } : {}),
           ...(adopted ? { adopted_ref: adopted.adoptedRef, pr_number: agent.pr_number ?? null } : {}),
         });
       } catch (err) {
@@ -445,6 +456,32 @@ function buildMcpServer(manager: AgentManager, principal: AuthedUser): McpServer
       try {
         return asText(await handbackChange(manager, agent, { userId: principal.userId, label: principal.email ?? "MCP" }));
       } catch (err) { return devError(err); }
+    }
+  );
+
+  server.registerTool(
+    "attach_pipeline_runs",
+    {
+      description:
+        "Give an existing agent the logs of pipeline runs (e.g. the failed gate it is fixing) as files in its /work/uploads — its pod can't reach the da_boss API, so this is how it reads a run's log. " +
+        "The agent gets them, named in its prompt, on its next turn: a running agent after its current turn, a stopped one when resumed or sent input. " +
+        `Up to ${MAX_ATTACHED_RUNS} runs; each must have finished. Requires 'agent:control' and 'review:read'.`,
+      inputSchema: {
+        agent_id: z.string(),
+        run_ids: z.array(z.string()).min(1).max(MAX_ATTACHED_RUNS).describe("Run ids (run_…) or daboss/<phase> status links"),
+      },
+    },
+    async ({ agent_id, run_ids }) => {
+      const deny = denyIfMissing(principal, "agent:control") ?? denyIfMissing(principal, "review:read"); if (deny) return deny;
+      const agent = await queries.getAgent(agent_id);
+      if (!agent) return asError(`No agent '${agent_id}'.`);
+      try {
+        const names = await attachRunLogs(agent.id, await loadAttachableRuns(run_ids), principal.email ?? principal.userId);
+        return asText({ agent_id: agent.id, state: agent.state, attached_files: names.map((n) => `/work/uploads/${n}`),
+          note: ["running", "waiting_permission", "waiting_input"].includes(agent.state) ? "The agent gets them on its next turn." : "The agent gets them when it next runs (resume_agent or send_input)." });
+      } catch (err) {
+        return asError(err instanceof Error ? err.message : String(err));
+      }
     }
   );
 
