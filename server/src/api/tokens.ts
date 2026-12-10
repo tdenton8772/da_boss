@@ -32,6 +32,8 @@ const TOKEN_ROUTES: Array<{ method: string; re: RegExp; scope: string }> = [
   { method: "POST", re: /^\/api\/agents\/[^/]+\/review$/, scope: "review:create" },
   { method: "GET", re: /^\/api\/agents\/[^/]+$/, scope: "review:read" },
   { method: "GET", re: /^\/api\/agents$/, scope: "review:read" },
+  // One run (the link a daboss/<phase> commit status points at), read-only.
+  { method: "GET", re: /^\/api\/pipeline\/runs\/[^/]+$/, scope: "review:read" },
 ];
 
 // secrets:read = list vault secret NAMES and check a pipeline's `requires:` (never a
