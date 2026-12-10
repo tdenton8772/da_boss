@@ -23,7 +23,7 @@ import { query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
 import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { sdkModelOptions } from "../models.js";
 import { repoConfigOptions } from "./isolation.js";
-import { attachmentNote, unannounced } from "./uploads.js";
+import { attachmentNote, unannounced, uploadsDir, ensurePodExcludes } from "./uploads.js";
 import { initDb, closeDb } from "../db/index.js";
 import * as queries from "../db/queries.js";
 import { shouldAutoApprove, mapPermissionDecision, type PermissionPolicy } from "../agent/tool-policy.js";
@@ -223,14 +223,15 @@ function extractText(msg: unknown): string | null {
   return parts.length ? parts.join("\n") : null;
 }
 
-/** Write the user's uploaded files into /work/uploads so the agent can read them —
+/** Write the user's uploaded files into /work/.daboss/uploads so the agent can read them —
  *  restores the "hand a file to the agent" flow that only worked when running local. */
 async function writeUploadedFiles(): Promise<string[]> {
   if (!AGENT_ID) return [];
   try {
     const files = await queries.getAgentFilesWithBytes(AGENT_ID);
     if (!files.length) return [];
-    const dir = `${WORK_DIR}/uploads`;
+    const dir = uploadsDir(WORK_DIR);
+    await ensurePodExcludes(WORK_DIR); // before the files exist: no commit can take them
     await mkdir(dir, { recursive: true });
     for (const f of files) {
       await writeFile(`${dir}/${f.name.replace(/[/\\]/g, "_")}`, f.bytes);
@@ -632,14 +633,14 @@ async function main(): Promise<void> {
     // eslint-disable-next-line no-constant-condition
     while (true) {
       // Attached files: on disk BEFORE the turn starts, and named in its prompt —
-      // an agent never looks in /work/uploads unless it's told (worker/uploads.ts).
+      // an agent never looks in /work/.daboss/uploads unless it's told (worker/uploads.ts).
       const uploaded = await writeUploadedFiles();
       const fresh = unannounced(uploaded, announcedUploads);
       fresh.forEach((n) => announcedUploads.add(n));
       if (fresh.length) {
         await queries.insertAgentEvent(AGENT_ID, "message", {
           role: "system",
-          content: `📎 Gave the agent ${fresh.length} attached file(s) in \`/work/uploads/\`: ${fresh.map((n) => `\`${n}\``).join(", ")}`,
+          content: `📎 Gave the agent ${fresh.length} attached file(s) in \`/work/.daboss/uploads/\`: ${fresh.map((n) => `\`${n}\``).join(", ")}`,
         }).catch(() => {});
       }
       const q = sdkQuery({
@@ -797,7 +798,7 @@ async function main(): Promise<void> {
       // repo tree at runtime. Never let `git add -A` stage those pod-local
       // artifacts into a commit/PR. Repo-local exclude — leaves tracked files
       // (e.g. the committed .daboss/pipeline.yaml) untouched.
-      await writeFile(`${WORK_DIR}/.git/info/exclude`, "\n.daboss/log\n.daboss/exit\n.daboss/artifact\n", { flag: "a" }).catch(() => {});
+      await ensurePodExcludes(WORK_DIR);
       await execFileAsync("git", ["-C", WORK_DIR, "add", "-A"], { timeout: 60_000 });
       const { stdout: status } = await execFileAsync("git", ["-C", WORK_DIR, "status", "--porcelain"], { timeout: 30_000 });
       if (status.trim()) {
@@ -879,7 +880,7 @@ async function main(): Promise<void> {
     // recovered from the node's kubelet volumes). Preserve it on a wip/ branch —
     // never on the agent's own branch, never opening a PR. Best-effort.
     try {
-      await writeFile(`${WORK_DIR}/.git/info/exclude`, "\n.daboss/log\n.daboss/exit\n.daboss/artifact\n", { flag: "a" }).catch(() => {});
+      await ensurePodExcludes(WORK_DIR);
       const { stdout: status } = await execFileAsync("git", ["-C", WORK_DIR, "status", "--porcelain"], { timeout: 30_000 });
       if (status.trim()) {
         const wipBranch = `wip/${AGENT_ID}`;

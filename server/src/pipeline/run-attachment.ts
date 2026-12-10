@@ -4,7 +4,7 @@
  * An agent's pod can't reach the da_boss API (it talks to da_boss only through
  * Postgres), so an agent told to fix a failed gate couldn't read that gate's log and
  * had to rerun the whole suite to find the failure. Attaching the run puts its log in
- * /work/uploads with the other attached files: the worker writes it there before the
+ * /work/.daboss/uploads with the other attached files: the worker writes it there before the
  * agent's next turn and names it in that turn's prompt (worker/uploads.ts).
  */
 import { nanoid } from "nanoid";
@@ -14,7 +14,7 @@ export const MAX_ATTACHED_RUNS = 5;
 
 export class RunAttachError extends Error {}
 
-/** The file name a run's log gets in /work/uploads. */
+/** The file name a run's log gets in /work/.daboss/uploads. */
 export function runLogFileName(run: Pick<queries.PipelineRun, "id" | "phase">): string {
   return `pipeline-run-${run.phase}-${run.id}.log`.replace(/[^A-Za-z0-9._-]/g, "_");
 }
@@ -62,7 +62,7 @@ export async function attachRunLogs(agentId: string, runs: queries.PipelineRun[]
     taken.add(name);
     await queries.insertAgentEvent(agentId, "message", {
       role: "system",
-      content: `📎 **${actor}** attached the log of ${run.phase} run \`${run.id}\` (${run.status}) — the agent reads it at \`/work/uploads/${name}\` on its next turn.`,
+      content: `📎 **${actor}** attached the log of ${run.phase} run \`${run.id}\` (${run.status}) — the agent reads it at \`/work/.daboss/uploads/${name}\` on its next turn.`,
     });
   }
   return names;

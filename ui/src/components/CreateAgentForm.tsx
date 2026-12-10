@@ -250,7 +250,7 @@ export function CreateAgentForm({
               <AttachButton onFiles={att.add} />
               <span className="text-xs text-gray-500">
                 Attach screenshots or example files — or paste / drop them here. The agent gets them in{" "}
-                <code className="text-gray-400">/work/uploads</code> and is told to read them.
+                <code className="text-gray-400">/work/.daboss/uploads</code> and is told to read them.
               </span>
             </div>
             {att.files.length > 0 && <div className="mt-2"><AttachmentChips files={att.files} onRemove={att.remove} /></div>}

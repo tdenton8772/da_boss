@@ -360,7 +360,7 @@ export const api = {
   getAgentPlans: (agentId: string) =>
     request<AgentPlanEntry[]>(`/agents/${agentId}/plans`),
 
-  // Files the user hands to the agent — delivered into /work/uploads in the pod.
+  // Files the user hands to the agent — delivered into /work/.daboss/uploads in the pod.
   uploadAgentFile: async (agentId: string, file: File) => {
     const res = await fetch(`${BASE}/agents/${agentId}/files?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file });
     if (!res.ok) { const b = await res.json().catch(() => ({})); throw new Error(b.error || `HTTP ${res.status}`); }

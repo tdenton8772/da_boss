@@ -1827,7 +1827,7 @@ export async function listAgentFiles(agentId: string): Promise<Array<{ id: strin
   );
   return res.rows;
 }
-/** name + bytes for every uploaded file — the worker writes these into /work/uploads. */
+/** name + bytes for every uploaded file — the worker writes these into /work/.daboss/uploads. */
 export async function getAgentFilesWithBytes(agentId: string): Promise<Array<{ name: string; bytes: Buffer }>> {
   const res = await getPool().query<{ name: string; bytes: Buffer }>(
     "SELECT name, bytes FROM agent_files WHERE agent_id=$1 ORDER BY created_at ASC",
